@@ -1,0 +1,8 @@
+torch>=2.0
+numpy>=1.23
+open_clip_torch>=2.20      # CLIP text encoder backbone
+pyyaml>=6.0
+# optional, only for offline LLM paraphrase precomputation:
+# openai>=1.0
+# only for running the test suite:
+# pytest>=7.0

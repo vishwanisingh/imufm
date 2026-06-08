@@ -1,0 +1,31 @@
+# Pre-training configuration (Section 4.1).
+seed: 42
+device: cuda
+text_paraphrases: 3
+
+data:
+  humanml3d_root: data/humanml3d
+  paraphrase_cache: data/paraphrases.json
+  sample_rate_hz: 20.0
+  min_active_joints: 1
+  max_active_joints: 5
+
+physics:
+  fps: 20.0
+  noise_std: 0.05
+  add_gravity: true
+  include_angular_velocity: true
+
+model:
+  in_channels: 6          # 3 accel + 3 gyro channels per joint
+  embed_dim: 512
+  clip_model_name: ViT-B-32
+  clip_pretrained: openai
+  freeze_text_encoder: false
+
+optim:
+  epochs: 50
+  batch_size: 64
+  lr: 0.0001
+  weight_decay: 0.0001
+  grad_clip: 1.0
