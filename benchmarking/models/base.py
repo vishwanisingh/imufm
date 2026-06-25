@@ -1,0 +1,225 @@
+"""Common interface for every benchmarked model.
+
+The benchmark only ever talks to a model through this contract, so adding a
+new model = writing one subclass. Each adapter owns its own resampling and
+reshaping (e.g. 50 Hz -> 30 Hz for ssl-wearables, channel->joint mapping for
+UniMTS); the harness always hands it canonical (N, L, C) windows at the
+native rate.
+"""
+from __future__ import annotations
+
+import copy
+from abc import ABC, abstractmethod
+
+import numpy as np
+
+
+class ModelAdapter(ABC):
+    name: str = "base"
+    # What the model can do, so the harness picks the right eval path.
+    supports_zeroshot: bool = False     # e.g. UniMTS text alignment
+    supports_features: bool = True      # frozen embedding extraction
+    supports_finetune: bool = False
+
+    def __init__(self, native_rate_hz: float, channel_names=None, **kwargs):
+        self.native_rate_hz = native_rate_hz
+        self.channel_names = channel_names
+        self.cfg = kwargs
+
+    @abstractmethod
+    def load(self):
+        """Download / instantiate weights. Called once before use."""
+
+    @abstractmethod
+    def extract_features(self, X: np.ndarray) -> np.ndarray:
+        """X: (N, L, C) at native rate -> embeddings (N, D).
+
+        The adapter is responsible for resampling/reshaping X to whatever the
+        underlying model expects.
+        """
+
+    # -- optional capabilities; override when the model supports them --------
+
+    def zero_shot(self, X: np.ndarray, label_texts: list[str]) -> np.ndarray:
+        """Return predicted class indices for X given candidate label strings."""
+        raise NotImplementedError(f"{self.name} has no zero-shot path")
+
+    # -- fine-tune interface --------------------------------------------------
+    # Adapters that support fine-tuning implement _prep_numpy + _encode_tensor.
+    # fit_finetune / predict_proba / reset are generic and live here.
+
+    def _prep_numpy(self, X: np.ndarray) -> tuple:
+        """Preprocess canonical (N, L, C) -> tuple of numpy arrays for the model."""
+        raise NotImplementedError(f"{self.name}: implement _prep_numpy for fine-tune")
+
+    def _encode_tensor(self, *tensors) -> "torch.Tensor":
+        """Forward pass through the encoder. Called with gradients enabled."""
+        raise NotImplementedError(f"{self.name}: implement _encode_tensor for fine-tune")
+
+    def _encoder_parameters(self):
+        """Iterable of parameters to update during fine-tuning (default: all)."""
+        return self.model.parameters()
+
+    def fit_finetune(self, X: np.ndarray, y: np.ndarray,
+                     seed: int = 42, n_epochs: int = 20,
+                     lr: float = 1e-4, batch_size: int = 32,
+                     epoch_log_fn=None, X_val=None, y_val=None):
+        """Reset to pretrained weights, attach a linear head, train end-to-end."""
+        if not hasattr(self, "_orig_state"):
+            raise RuntimeError(f"{self.name}.load() must be called before fit_finetune()")
+        inputs = self._prep_numpy(X)
+        inputs_val = self._prep_numpy(X_val) if X_val is not None else None
+        y_val_np = np.asarray(y_val, dtype=np.int64) if y_val is not None else None
+        self.model.load_state_dict(self._orig_state)
+        self.model.train()
+        self._head = _ft_loop(
+            self._encoder_parameters(), self._encode_tensor, inputs,
+            np.asarray(y, dtype=np.int64), n_epochs, lr, batch_size, seed, self.device,
+            epoch_log_fn=epoch_log_fn,
+            inputs_val=inputs_val, y_val=y_val_np,
+        )
+        self.model.eval()
+
+    def predict_proba(self, X: np.ndarray, batch_size: int = 32) -> np.ndarray:
+        """Return class probabilities (N, n_classes) using the fine-tuned model."""
+        if not hasattr(self, "_head"):
+            raise RuntimeError("fit_finetune() must be called before predict_proba()")
+        import torch
+        import torch.nn.functional as F
+        inputs = self._prep_numpy(X)
+        probs = []
+        with torch.no_grad():
+            for i in range(0, len(inputs[0]), batch_size):
+                tb = tuple(torch.from_numpy(a[i:i + batch_size]).to(self.device)
+                           for a in inputs)
+                emb = self._encode_tensor(*tb)
+                probs.append(F.softmax(self._head(emb), dim=-1).cpu().numpy())
+        return np.concatenate(probs, 0)
+
+    def reset(self):
+        """Restore pretrained weights and drop any fine-tuned head."""
+        if hasattr(self, "_orig_state"):
+            self.model.load_state_dict(self._orig_state)
+            self.model.eval()
+        if hasattr(self, "_head"):
+            del self._head
+
+    # -- legacy alias ---------------------------------------------------------
+    def predict(self, X: np.ndarray) -> np.ndarray:
+        return self.predict_proba(X).argmax(1)
+
+
+# ---------------------------------------------------------------------------
+
+def _ft_loop(encoder_params, encode_fn, inputs, y,
+             n_epochs, lr, batch_size, seed, device,
+             epoch_log_fn=None, inputs_val=None, y_val=None):
+    """Train a linear head end-to-end with the encoder.
+
+    encoder_params: iterable of nn.Parameter (from the encoder to fine-tune)
+    encode_fn:      callable(*batch_tensors) -> (B, D) embedding tensor
+    inputs:         tuple of numpy arrays (one per arg to encode_fn)
+    y:              int64 label array
+    inputs_val/y_val: optional held-out data; enables per-epoch val metrics
+    Returns:        trained nn.Linear head (on device, in eval mode)
+    """
+    import torch
+    import torch.nn as nn
+
+    classes = np.unique(y)
+    n_cls = len(classes)
+    counts = np.bincount(y, minlength=n_cls).clip(1)
+    cw = torch.tensor(len(y) / (n_cls * counts), dtype=torch.float32, device=device)
+
+    with torch.no_grad():
+        sample = tuple(torch.from_numpy(a[:1]).to(device) for a in inputs)
+        d = int(encode_fn(*sample).shape[-1])
+
+    torch.manual_seed(seed)
+    head = nn.Linear(d, n_cls).to(device)
+    nn.init.xavier_uniform_(head.weight)
+    nn.init.zeros_(head.bias)
+
+    opt = torch.optim.AdamW(list(encoder_params) + list(head.parameters()), lr=lr)
+    loss_fn = nn.CrossEntropyLoss(weight=cw)
+
+    rng = np.random.default_rng(seed)
+    idx = np.arange(len(y))
+    val_idx = np.arange(len(y_val)) if y_val is not None else None
+    best_val_loss = float("inf")
+
+    head.train()
+    for ep in range(n_epochs):
+        rng.shuffle(idx)
+        ep_loss = 0.0
+        n_batches = 0
+        for s in range(0, len(idx), batch_size):
+            bi = idx[s:s + batch_size]
+            tb = tuple(torch.from_numpy(a[bi]).to(device) for a in inputs)
+            yb = torch.from_numpy(y[bi]).to(device)
+            emb = encode_fn(*tb)
+            opt.zero_grad()
+            loss = loss_fn(head(emb), yb)
+            loss.backward()
+            opt.step()
+            ep_loss += loss.item()
+            n_batches += 1
+        avg_train = ep_loss / n_batches
+        metrics = {"train_loss": avg_train}
+
+        if inputs_val is not None and y_val is not None:
+            head.eval()
+            val_loss_sum = 0.0
+            val_n_batches = 0
+            all_probs = []
+            with torch.no_grad():
+                for s in range(0, len(val_idx), batch_size):
+                    bi = val_idx[s:s + batch_size]
+                    tb_v = tuple(torch.from_numpy(a[bi]).to(device) for a in inputs_val)
+                    yb_v = torch.from_numpy(y_val[bi]).to(device)
+                    emb_v = encode_fn(*tb_v)
+                    logits = head(emb_v)
+                    val_loss_sum += loss_fn(logits, yb_v).item()
+                    val_n_batches += 1
+                    all_probs.append(torch.softmax(logits, dim=-1).cpu().numpy())
+            avg_val = val_loss_sum / val_n_batches
+            metrics["val_loss"] = round(avg_val, 4)
+            all_probs_np = np.concatenate(all_probs)
+            try:
+                from sklearn.metrics import roc_auc_score as _rauc
+                if len(np.unique(y_val)) >= 2:
+                    metrics["val_auc"] = round(float(_rauc(y_val, all_probs_np[:, 1])), 4)
+            except (ValueError, ImportError):
+                pass
+            is_best = avg_val < best_val_loss
+            if is_best:
+                best_val_loss = avg_val
+            metrics["is_best"] = is_best
+            head.train()
+
+        val_str = (
+            f"  val_loss={metrics['val_loss']:.4f}"
+            + (f"  val_auc={metrics['val_auc']:.3f}" if "val_auc" in metrics else "")
+            if "val_loss" in metrics else ""
+        )
+        print(f"    epoch {ep+1:>2d}/{n_epochs}  loss={avg_train:.4f}{val_str}")
+        if epoch_log_fn is not None:
+            epoch_log_fn(ep, metrics)
+
+    head.eval()
+    return head
+
+
+def resample_linear(X: np.ndarray, src_hz: float, dst_hz: float) -> np.ndarray:
+    """Cheap per-channel linear resample of (N, L, C) along the time axis."""
+    if abs(src_hz - dst_hz) < 1e-6:
+        return X
+    n, L, c = X.shape
+    new_L = max(1, int(round(L * dst_hz / src_hz)))
+    src_t = np.linspace(0.0, 1.0, L)
+    dst_t = np.linspace(0.0, 1.0, new_L)
+    out = np.empty((n, new_L, c), dtype=X.dtype)
+    for i in range(n):
+        for ch in range(c):
+            out[i, :, ch] = np.interp(dst_t, src_t, X[i, :, ch])
+    return out

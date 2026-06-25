@@ -1,0 +1,56 @@
+# ============================================================
+# xdash IMU benchmarking - central config
+# Everything model-agnostic lives here. Per-model rates/shapes
+# are handled inside each adapter (benchmarking/models/*).
+# ============================================================
+
+data:
+  # Directory holding the processed pickles:
+  #   control_data_task{1..6}.pkl, patient_data_task{1..6}.pkl
+  processed_dir: "storage/processed/xdash"
+  tasks: [1, 2, 3, 4, 5, 6]
+  groups:                       # filename prefix -> integer label
+    control: 0
+    patient: 1
+
+signal:
+  native_rate_hz: 50            # inferred from dt = 0.02 s (timestamp col)
+  time_col: 0                   # column index of the timestamp
+
+  # Indices (into the raw array, time_col included) of the channels
+  # you want to keep, in the order you want them. Leave as null to
+  # auto-use every column except time_col.
+  channel_indices: null
+  # Human-readable names for the kept channels (optional, same order).
+  channel_names: null
+  # If your accel is in g and you want m/s^2, list the accel channel
+  # indices here and set gravity multiply below. Leave empty to skip.
+  accel_channels: []
+  convert_g_to_ms2: false
+  n_sensors: 3
+  # --------------------------------------------------
+
+windowing:
+  length_s: 5.0                 # 5 s windows (matches UniMTS' eval horizon)
+  stride_s: 2.5                 # 50% overlap; raise to reduce window count
+  drop_last_partial: true       # discard a trailing window shorter than length_s
+  min_windows_per_subject: 1    # subjects with fewer are dropped (flagged)
+
+split:
+  scheme: "subject_group_kfold" # group = subject_id, stratified by class
+  n_folds: 5
+  seed: 42
+  # Alternatively a single holdout: set n_folds: 1 and test_frac below.
+  test_frac: 0.25
+
+normalize:
+  method: "zscore"              # per-channel; FIT ON TRAIN ONLY (no leakage)
+  per_channel: true
+
+finetune:
+  n_epochs: 20
+  lr: 0.0001
+  batch_size: 32
+
+few_shot_subjects: [null,1,3,5,10]
+few_shot_n_seeds: 5
