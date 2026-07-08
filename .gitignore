@@ -10,6 +10,7 @@ checkpoints/
 .ipynb_checkpoints/
 .pytest_cache/
 .venv/
+.env.local
 
 storage/
 benchmarking/external/

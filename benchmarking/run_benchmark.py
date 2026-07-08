@@ -1,5 +1,5 @@
 """End-to-end benchmark runner.
-
+#TODO: Needs update
 Pipeline per run:
   load pickles -> derive kinematics -> window (5 s) -> per model:
     extract frozen features -> subject-grouped probe (full-shot + few-shot)
@@ -13,12 +13,17 @@ encoder weights) is a heavier, model-specific step left as an extension
 Usage:
     python -m benchmarking.run_benchmark \
         --config benchmarking/config.yaml \
-        --models biobankssl moment \
-        --device cpu --output benchmarking/results
+        --models sslwearables moment unimts imagebind \
+        --device cuda \
+        --output benchmarking/results \
+        --downstream_tasks injury_vs_healthy task_recognition \
+        --wandb \
+        --wandb_run my_run_name
+s
 
 UniMTS additionally needs --unimts_repo and --unimts_ckpt.
 """
-from __future__ import annotations
+# from __future__ import annotations
 
 import argparse
 import csv
@@ -32,10 +37,33 @@ from .data.derive import derive, assemble
 from .data.windows import make_windows
 from .eval.probe import run_probe
 from .eval.finetune import run_finetune
+from .eval.task_recognition import run_transfer_probe
+
+
+def _load_env_file(path):
+    """Load simple KEY=VALUE lines (e.g. WANDB_API_KEY) into os.environ.
+
+    Only fills keys not already set, so a real env var always wins over the
+    file. Kept dependency-free (no python-dotenv) so it works unmodified on
+    both a local checkout and the HPC conda env once .env.local is rsynced
+    over alongside the code (see hpc/sync.sh).
+    """
+    if not os.path.isfile(path):
+        return
+    with open(path) as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, _, value = line.partition("=")
+            os.environ.setdefault(key.strip(), value.strip().strip("'\""))
+
 
 _wandb = None             # set to wandb module in main() when --wandb is passed
 _wb_epoch_rows: list = [] # accumulates per-epoch loss for end-of-run table
 _wb_curve_data: dict = {} # key: (model, combo, eval_type, regime) -> subject OOF predictions
+_wb_fold_aucs:  dict = {} # key: (model, combo, eval_type, regime) -> {roc_auc:[...], pr_auc:[...]}
+_wb_cluster_diag: dict = {} # key: (model, combo, tag) -> {n_clusters, noise_frac, ari_*, nmi_*}
 
 CHANNEL_GROUPS = ["accel", "angvel"]   # canonical 18-ch kinematics fed to models #TODO: for our 2 models 
 #TODO:       ['accel']                       -> ssl-wearables style (1 sensor downstream)
@@ -107,33 +135,288 @@ def _merge_seed_results(results: list) -> dict:
     return merged
 
 
-def _log_row(row: dict):
-    """Log key subject-level metrics per result row for live W&B monitoring."""
+def _log_embedding_plot(feats, y, subject, task=None,
+                        model_name="", combo="all", tag="frozen",
+                        seeds=(42, 123)):
+    """UMAP (or t-SNE fallback) of embeddings, logged to W&B.
+
+    tag="frozen"   -> frozen encoder, called once per model/combo
+    tag="finetuned" -> encoder updated by fine-tuning, called after run_finetune
+
+    Grid: one row per seed in `seeds` (subsample + projection reseeded each
+    row, as a quick check that panel structure isn't a sampling artifact),
+    three columns per row: colored by group (patient/control), by subject,
+    by task. Subsample to 2000 windows for speed when the window count is
+    large.
+    """
     if _wandb is None or _wandb.run is None:
         return
-    auc = row.get("subject_roc_auc")
-    f1  = row.get("subject_macro_f1")
-    if auc is None and f1 is None:
+
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from sklearn.preprocessing import StandardScaler
+
+    feats_all    = np.asarray(feats)
+    y_all        = np.asarray(y)
+    subject_all  = np.asarray(subject)
+    task_all     = np.asarray(task) if task is not None else None
+
+    n_panels = 3 if task_all is not None else 2
+    fig, axes = plt.subplots(len(seeds), n_panels,
+                             figsize=(5 * n_panels, 5 * len(seeds)),
+                             squeeze=False)
+
+    method = None
+    for row, seed in enumerate(seeds):
+        feats_s, y_s, subject_s, task_s = feats_all, y_all, subject_all, task_all
+        N = len(feats_all)
+        if N > 2000:
+            rng = np.random.default_rng(seed)
+            idx = rng.choice(N, 2000, replace=False)
+            feats_s, y_s, subject_s = feats_all[idx], y_all[idx], subject_all[idx]
+            if task_all is not None:
+                task_s = task_all[idx]
+
+        feats_std = StandardScaler().fit_transform(feats_s)
+
+        try:
+            import umap as umap_lib
+            coords = umap_lib.UMAP(n_components=2, random_state=seed).fit_transform(feats_std)
+            method = "UMAP"
+        except ImportError:
+            from sklearn.manifold import TSNE
+            perp = min(30, len(feats_std) - 1)
+            coords = TSNE(n_components=2, random_state=seed, perplexity=perp).fit_transform(feats_std)
+            method = "t-SNE"
+
+        row_axes = axes[row]
+
+        # panel 1: group label (patient / control)
+        cmap_g = plt.colormaps.get_cmap("Set1").resampled(len(np.unique(y_s)))
+        for cls in np.unique(y_s):
+            m = y_s == cls
+            row_axes[0].scatter(coords[m, 0], coords[m, 1],
+                                c=[cmap_g(int(cls))], s=8, alpha=0.6,
+                                label=f"class {int(cls)}")
+        row_axes[0].set_title(f"seed={seed} | by group (patient/control)")
+        row_axes[0].legend(markerscale=3, fontsize=8)
+
+        # panel 2: subject identity: reveals subject-level clustering
+        subj_ids = np.unique(subject_s)
+        cmap_s   = plt.colormaps.get_cmap("tab20").resampled(len(subj_ids))
+        for si, s in enumerate(subj_ids):
+            m = subject_s == s
+            row_axes[1].scatter(coords[m, 0], coords[m, 1],
+                                c=[cmap_s(si)], s=8, alpha=0.5)
+        row_axes[1].set_title(f"seed={seed} | by subject (each colour = 1 person)")
+
+        # panel 3: task label
+        if task_s is not None:
+            cmap_t = plt.colormaps.get_cmap("Set2").resampled(len(np.unique(task_s)))
+            for t in np.unique(task_s):
+                m = task_s == t
+                row_axes[2].scatter(coords[m, 0], coords[m, 1],
+                                    c=[cmap_t(int(t))], s=8, alpha=0.6,
+                                    label=f"task {int(t)}")
+            row_axes[2].set_title(f"seed={seed} | by task")
+            row_axes[2].legend(markerscale=3, fontsize=8)
+
+        for ax in row_axes:
+            ax.set_xlabel(f"{method}-1"); ax.set_ylabel(f"{method}-2")
+
+    fig.suptitle(f"{model_name} | {combo} | {tag} embeddings ({method})", fontsize=10)
+    fig.tight_layout()
+
+    key = f"embeddings/{model_name}/{combo}/{tag}"
+    _wandb.log({key: _wandb.Image(fig)})
+    plt.close(fig)
+
+
+def _log_cluster_diagnostics(feats, y, subject, task=None,
+                             model_name="", combo="all", tag="frozen",
+                             n_components=10, n_neighbors=30, min_dist=0.0,
+                             min_cluster_size=15, seed=42):
+    """HDBSCAN clustering on a UMAP projection, to sanity-check whether frozen
+    (or fine-tuned) embeddings separate into natural clusters independent of
+    the supervised probe. Quantitative diagnostic, not a visualization.
+
+    Unlike _log_embedding_plot (2D, min_dist tuned for readable scatter plots),
+    this projects to n_components dims with min_dist=0.0 and a higher
+    n_neighbors — settings favor tight, well-separated clusters for HDBSCAN
+    over visual aesthetics (see UMAP clustering best practices).
+    """
+    if _wandb is None or _wandb.run is None:
         return
-    prefix = f"{row['model']}/{row['eval_type']}/{row['regime']}"
-    metrics = {}
-    if auc is not None:
-        metrics[f"{prefix}/subject_roc_auc"] = auc
-    if f1 is not None:
-        metrics[f"{prefix}/subject_macro_f1"] = f1
-    _wandb.log(metrics)
+
+    try:
+        import umap as umap_lib
+    except ImportError:
+        return  # this diagnostic is UMAP-specific; skip if unavailable
+
+    from sklearn.preprocessing import StandardScaler
+    from sklearn.cluster import HDBSCAN
+    from sklearn.metrics import adjusted_rand_score, normalized_mutual_info_score
+
+    feats    = np.asarray(feats)
+    y        = np.asarray(y)
+    subject  = np.asarray(subject)
+    task_arr = np.asarray(task) if task is not None else None
+
+    N = len(feats)
+    if N > 2000:
+        rng = np.random.default_rng(seed)
+        idx = rng.choice(N, 2000, replace=False)
+        feats, y, subject = feats[idx], y[idx], subject[idx]
+        if task_arr is not None:
+            task_arr = task_arr[idx]
+
+    feats_std = StandardScaler().fit_transform(feats)
+    n_comp = min(n_components, feats_std.shape[1], len(feats_std) - 1)
+    coords = umap_lib.UMAP(n_components=n_comp, n_neighbors=n_neighbors,
+                           min_dist=min_dist, random_state=seed).fit_transform(feats_std)
+
+    labels = HDBSCAN(min_cluster_size=min_cluster_size, copy=False).fit_predict(coords)
+    n_clusters = len(set(labels)) - (1 if -1 in labels else 0)
+    noise_frac = float(np.mean(labels == -1))
+
+    # Agreement against all three panels shown in _log_embedding_plot: does the
+    # unsupervised clustering line up with group, subject identity, or task?
+    # ari/nmi of 1 = good clustering, 0 = no agreement.
+    scores: dict[str, tuple[float, float]] = {}
+    for suffix, labels_true in (("group", y), ("subject", subject), ("task", task_arr)):
+        if labels_true is None or len(np.unique(labels_true)) < 2:
+            continue
+        ari = round(adjusted_rand_score(labels_true, labels), 4)
+        nmi = round(normalized_mutual_info_score(labels_true, labels), 4)
+        scores[suffix] = (ari, nmi)
+
+    print(f"  [cluster-diag] {model_name}/{combo}/{tag}: {n_clusters} clusters, "
+          f"{noise_frac:.1%} noise, "
+          f"ARI(group)={scores.get('group', ('n/a',))[0]}  "
+          f"ARI(subject)={scores.get('subject', ('n/a',))[0]}  "
+          f"ARI(task)={scores.get('task', ('n/a',))[0]}")
+
+    _wb_cluster_diag[(model_name, combo, tag)] = {
+        "n_clusters": n_clusters, "noise_frac": noise_frac, "scores": scores,
+    }
+
+    if not scores:
+        return
+
+    fig = build_cluster_chart(scores, n_clusters, noise_frac, model_name, combo, tag)
+    key = f"clustering/{model_name}/{combo}/{tag}"
+    _wandb.log({key: _wandb.Image(fig)})
+    import matplotlib.pyplot as plt
+    plt.close(fig)
 
 
-def _make_epoch_log_fn(model: str, combo: str, regime: str):
+def build_cluster_chart(scores: dict, n_clusters: int, noise_frac: float,
+                        model_name: str, combo: str, tag: str):
+    """Grouped ARI/NMI bar chart for one (model, combo, tag).
+
+    scores: {"group"/"subject"/"task": (ari, nmi)}. Shared by the live
+    diagnostic path and rebuild_cluster_charts.py, which reconstructs this
+    exact chart from scalars already logged in past W&B runs -- one bar
+    chart per call instead of 6-7 single-point scalar line charts (each
+    metric here is only ever logged once, so a W&B line chart just renders
+    a single dot for it).
+    """
+    import numpy as np
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    labels_x = list(scores.keys())
+    ari_vals = [scores[k][0] for k in labels_x]
+    nmi_vals = [scores[k][1] for k in labels_x]
+    x = np.arange(len(labels_x))
+    width = 0.35
+
+    fig, ax = plt.subplots(figsize=(max(4, len(labels_x) * 1.8), 4))
+    ax.bar(x - width / 2, ari_vals, width, label="ARI", color="#4C72B0")
+    ax.bar(x + width / 2, nmi_vals, width, label="NMI", color="#DD8452")
+    ax.axhline(0, color="gray", linewidth=0.8)
+    ax.set_xticks(x)
+    ax.set_xticklabels(labels_x)
+    ax.set_ylabel("Agreement with unsupervised clusters")
+    ax.set_title(f"{model_name} | {combo} | {tag}\n"
+                 f"{n_clusters} clusters, {noise_frac:.1%} noise")
+    ax.legend(fontsize=8)
+    fig.tight_layout()
+    return fig
+
+
+_SUMMARY_COLS = [
+    "model", "downstream_task", "eval_type", "regime",
+    "subject_roc_auc", "subject_roc_auc_std",
+    "subject_pr_auc",  "subject_pr_auc_std",
+    "subject_macro_f1", "subject_ece",
+    "subject_sensitivity", "subject_specificity", "subject_balanced_acc",
+    "n_eval",
+]
+
+
+def _log_live_summary_table(rows: list):
+    """Log an accumulating results table after each model completes.
+
+    Logged as 'live_results' so W&B renders it as a filterable/sortable table
+    in the run page. Users can pivot it into a bar chart directly in the UI.
+    """
+    if _wandb is None or _wandb.run is None:
+        return
+    data = [[r.get(c) for c in _SUMMARY_COLS] for r in rows
+            if r.get("eval_type") in ("linear_probe",
+                                      "ft_full", "ft_head_only", "ft_last_block")]
+    if data:
+        _wandb.log({"live_results": _wandb.Table(columns=_SUMMARY_COLS, data=data)})
+
+
+def _log_row(row: dict):
+    """Log subject-level metrics per completed regime as a live few-shot curve.
+
+    regime -> numeric k so W&B plots a curve vs few_shot_k (x-axis):
+      few1->1, few3->3, few5->5, few10->10, full->40
+    std fields capture cross-fold (full) or cross-seed (few-shot) variance.
+    """
+    if _wandb is None or _wandb.run is None:
+        return
+    regime = row.get("regime", "full")
+    k_val = 40 if regime == "full" else int(regime.replace("few", ""))
+    model    = row["model"]
+    eval_type = row["eval_type"]
+    dt       = row.get("downstream_task", "injury_vs_healthy")
+    prefix   = f"{model}/{dt}/{eval_type}"
+    step_key = f"{model}/{dt}/few_shot_k"
+
+    metrics = {step_key: k_val}
+    for key in [
+        "subject_roc_auc",  "subject_roc_auc_std",
+        "subject_pr_auc",   "subject_pr_auc_std",
+        "subject_macro_f1",
+        "subject_ece",
+        "subject_sensitivity", "subject_specificity", "subject_balanced_acc",
+        "subject_opt_threshold",
+        "window_roc_auc", "window_pr_auc", "window_macro_f1",
+    ]:
+        v = row.get(key)
+        if v is not None:
+            metrics[f"{prefix}/{key}"] = v
+
+    if len(metrics) > 1:
+        _wandb.log(metrics)
+
+
+def _make_epoch_log_fn(model: str, combo: str, regime: str, eval_type: str = "ft_full"):
     """Return a (fold_i, epoch, metrics_dict) callback that logs training curves live."""
     def _fn(fold_i: int, epoch: int, metrics: dict):
         row = {"model": model, "combo": combo, "regime": regime,
-               "fold": fold_i, "epoch": epoch}
+               "eval_type": eval_type, "fold": fold_i, "epoch": epoch}
         row.update(metrics)
         _wb_epoch_rows.append(row)
         if _wandb is None or _wandb.run is None:
             return
-        prefix = f"finetune/{model}/{combo}/{regime}/fold{fold_i}"
+        prefix = f"{eval_type}/{model}/{combo}/{regime}/fold{fold_i}"
         log_dict = {}
         if "train_loss" in metrics:
             log_dict[f"{prefix}/train_loss"] = metrics["train_loss"]
@@ -146,22 +429,45 @@ def _make_epoch_log_fn(model: str, combo: str, regime: str):
     return _fn
 
 
+# Fixed, comprehensive column schema for results.csv. Must NOT be derived
+# from whichever row happens to arrive first: classification_metrics()
+# returns different keys for binary vs. multi-class downstream tasks (e.g.
+# task_recognition's "r_at_2" doesn't exist for injury_vs_healthy), and a
+# schema inferred from one row silently drops any key another row shape
+# needs via DictWriter's extrasaction="ignore" -- that previously discarded
+# window_r_at_2/subject_r_at_2 for every task_recognition row without error.
+_RESULTS_FRONT = ["model", "combo", "downstream_task", "eval_type", "regime", "n_eval"]
+_RESULTS_METRIC_COLUMNS = [
+    "window_acc", "window_macro_f1", "window_roc_auc", "window_pr_auc", "window_r_at_2",
+    "subject_acc", "subject_macro_f1", "subject_roc_auc", "subject_pr_auc", "subject_r_at_2",
+    "subject_sensitivity", "subject_specificity", "subject_balanced_acc",
+    "subject_opt_threshold", "subject_ece",
+    "subject_roc_auc_std", "subject_pr_auc_std",
+]
+_RESULTS_FIELDNAMES = _RESULTS_FRONT + _RESULTS_METRIC_COLUMNS
+
+
 def _open_sink(output_dir: str):
     """Open (or append to) the results CSV. Returns (sink, close, path, done).
 
     sink(row) writes one row and flushes immediately so partial runs are
     recoverable if the process is killed mid-benchmark.
-    done is a set of (model, combo, eval_type, regime) tuples already in the file.
+    done is a set of (model, combo, eval_type, regime, downstream_task) tuples
+    already in the file.
     """
     os.makedirs(output_dir, exist_ok=True)
     path = os.path.join(output_dir, "results.csv")
-    write_header = not os.path.exists(path)
+    # getsize, not just exists: open(path, "a") below creates an empty file
+    # as a side effect, so "exists" alone would permanently skip the header
+    # on every future run if an earlier run ever wrote zero rows.
+    write_header = not os.path.exists(path) or os.path.getsize(path) == 0
 
     done: set = set()
     if not write_header:
         with open(path, newline="") as _f:
             for r in csv.DictReader(_f):
-                done.add((r.get("model"), r.get("combo"), r.get("eval_type"), r.get("regime")))
+                dt = r.get("downstream_task") or "injury_vs_healthy"
+                done.add((r.get("model"), r.get("combo"), r.get("eval_type"), r.get("regime"), dt))
         print(f"[sink] found {len(done)} existing result(s), will skip duplicates")
 
     fh = open(path, "a", newline="")
@@ -169,9 +475,65 @@ def _open_sink(output_dir: str):
 
     def sink(row: dict):
         if _writer[0] is None:
-            front = ["model", "combo", "eval_type", "regime", "n_eval"]
-            keys = front + [k for k in row if k not in front]
-            _writer[0] = csv.DictWriter(fh, fieldnames=keys, extrasaction="ignore")
+            # Fixed schema, independent of which row/process/job gets here
+            # first -- keeps every job's appends aligned with the file's
+            # actual on-disk header regardless of write order.
+            _writer[0] = csv.DictWriter(fh, fieldnames=_RESULTS_FIELDNAMES, extrasaction="ignore")
+            if write_header:
+                _writer[0].writeheader()
+        _writer[0].writerow(row)
+        fh.flush()
+
+    def close():
+        fh.close()
+
+    return sink, close, path, done
+
+
+_TRANSFER_FRONT = ["model", "combo", "downstream_task",
+                   "train_n_subjects", "n_seeds_run",
+                   "healthy_n_subjects", "patient_n_subjects"]
+_TRANSFER_METRIC_COLUMNS = [
+    "healthy_acc", "healthy_acc_std", "healthy_macro_f1", "healthy_macro_f1_std",
+    "healthy_r_at_2", "healthy_r_at_2_std",
+    "patient_acc", "patient_acc_std", "patient_macro_f1", "patient_macro_f1_std",
+    "patient_r_at_2", "patient_r_at_2_std",
+    "acc_gap", "acc_gap_std",
+]
+_TRANSFER_FIELDNAMES = _TRANSFER_FRONT + _TRANSFER_METRIC_COLUMNS
+
+
+def _open_transfer_sink(output_dir: str):
+    """Open (or append to) the transfer-probe results CSV.
+
+    Written to transfer_results.csv (separate from results.csv) because the
+    column schema — healthy_acc, patient_acc, acc_gap, … — differs from the
+    standard probe rows and mixing them would leave most cells empty.
+
+    Dedup key: (model, combo, downstream_task).
+    """
+    os.makedirs(output_dir, exist_ok=True)
+    path = os.path.join(output_dir, "transfer_results.csv")
+    # getsize, not just exists: open(path, "a") below creates an empty file
+    # as a side effect, so "exists" alone would permanently skip the header
+    # on every future run if an earlier run ever wrote zero rows.
+    write_header = not os.path.exists(path) or os.path.getsize(path) == 0
+
+    done: set = set()
+    if not write_header:
+        with open(path, newline="") as _f:
+            for r in csv.DictReader(_f):
+                done.add((r.get("model"), r.get("combo"), r.get("downstream_task")))
+        print(f"[transfer_sink] found {len(done)} existing result(s), will skip duplicates")
+
+    fh = open(path, "a", newline="")
+    _writer: list = [None]
+
+    def sink(row: dict):
+        if _writer[0] is None:
+            # Fixed schema (see _RESULTS_FIELDNAMES) so column alignment
+            # doesn't depend on which row happens to arrive first.
+            _writer[0] = csv.DictWriter(fh, fieldnames=_TRANSFER_FIELDNAMES, extrasaction="ignore")
             if write_header:
                 _writer[0].writeheader()
         _writer[0].writerow(row)
@@ -188,13 +550,18 @@ def _emit(row: dict, rows: list, sink, done: set):
     rows.append(row)
     _log_row(row)
     sink(row)
-    done.add((row.get("model"), row.get("combo"), row.get("eval_type"), row.get("regime")))
+    done.add((row.get("model"), row.get("combo"), row.get("eval_type"), row.get("regime"),
+              row.get("downstream_task", "injury_vs_healthy")))
 
 
-def evaluate_model(name, adapter, records, cfg, sink=None, done: set | None = None) -> list[dict]:
+def evaluate_model(name, adapter, records, cfg, sink=None, done: set | None = None,
+                   downstream_tasks: tuple = ("injury_vs_healthy",),
+                   eval_types: tuple = ("linear_probe", "ft_full", "ft_head_only", "ft_last_block"),
+                   transfer_sink=None, transfer_done: set | None = None) -> list[dict]:
     print(f"\n=== {name} ===")
     _sink = sink or (lambda r: None)
     _done = done if done is not None else set()
+    _transfer_done = transfer_done if transfer_done is not None else set()
     adapter.load()
     n_folds = cfg["split"]["n_folds"]
     seed = cfg["split"]["seed"]
@@ -203,60 +570,171 @@ def evaluate_model(name, adapter, records, cfg, sink=None, done: set | None = No
     ft_epochs = ft_cfg.get("n_epochs", 20)
     ft_lr = ft_cfg.get("lr", 1e-4)
     ft_bs = ft_cfg.get("batch_size", 32)
+    n_few_seeds = cfg.get("few_shot_n_seeds", 5)
     rows = []
+
     for combo in combos_from_cfg(cfg):
         recs = subset(records, combo)
         if not recs:
             continue
         ws = make_windows(recs, cfg)
+        feats = None  # lazy; shared across downstream tasks since ws.X is the same
+        _frozen_emb_logged = False   # log frozen UMAP once per combo
 
-        # --- linear probe (frozen features) ---
-        feats = None
-        n_few_seeds = cfg.get("few_shot_n_seeds", 5)
-        for k in few_shot_ks:
-            regime = "full" if k is None else f"few{k}"
-            if (name, combo, "linear_probe", regime) in _done:
-                print(f"  {combo:7s} [probe] {regime:<7s} skipped (already in results)")
+        for downstream_task in downstream_tasks:
+            # task_recognition: y = task labels (1-6), few-shot trains on healthy controls only, test on 1) healthy, test on 2) patients
+            # injury_vs_healthy: y = group labels (0/1), standard per-class few-shot
+            # TODO: transfer probe
+            if downstream_task == "task_recognition":
+                y_labels = ws.task
+                group_arr = ws.y
+                few_shot_fr_group = 0        # train on healthy controls only
+                subject_level = False          # each subject does all tasks; window-level eval
+
+                # --- transfer probe (Phase 2): train on healthy, eval on healthy + patients ---
+                tr_key = (name, combo, downstream_task)
+                if transfer_sink is not None and tr_key not in _transfer_done:
+                    if feats is None:
+                        feats = adapter.extract_features(ws.X)
+                    tr_res = run_transfer_probe(
+                        feats, ws.task, ws.y, ws.subject,
+                        train_frac=0.5, seed=seed, n_seeds=n_few_seeds,
+                    )
+                    if tr_res:
+                        tr_row = {"model": name, "combo": combo,
+                                  "downstream_task": downstream_task, **tr_res}
+                        transfer_sink(tr_row)
+                        _transfer_done.add(tr_key)
+                        _fmt = lambda v: f"{v:.4f}" if isinstance(v, float) else str(v)
+                        print(f"  [transfer] {combo:7s} "
+                              f"healthy_acc={_fmt(tr_res.get('healthy_acc', 'n/a'))}  "
+                              f"patient_acc={_fmt(tr_res.get('patient_acc', 'n/a'))}  "
+                              f"gap={_fmt(tr_res.get('acc_gap', 'n/a'))}  "
+                              f"±{_fmt(tr_res.get('acc_gap_std', 'n/a'))}")
+                # task_recognition only ever reports through the transfer
+                # probe (transfer_results.csv) -- the standard linear_probe/
+                # fine-tune sweep below answers a different question ("can
+                # this representation recognize tasks at all") and doesn't
+                # belong in results.csv alongside injury_vs_healthy rows.
                 continue
-            if feats is None:
-                feats = adapter.extract_features(ws.X)
-            if k is None:
-                few = run_probe(feats, ws.y, ws.subject, n_folds, seed, few_shot_subjects=None)
-                if few.get("subject_oof"):
-                    _wb_curve_data[(name, combo, "linear_probe", regime)] = few["subject_oof"]
             else:
-                seed_runs = [
-                    run_probe(feats, ws.y, ws.subject, n_folds, seed + s, few_shot_subjects=k)
-                    for s in range(n_few_seeds)
-                ]
-                few = _merge_seed_results(seed_runs)
-                if seed_runs[0].get("subject_oof"):
-                    _wb_curve_data[(name, combo, "linear_probe", regime)] = seed_runs[0]["subject_oof"]
-            row = {"model": name, "combo": combo, "eval_type": "linear_probe", "regime": regime, **_flatten(few)}
-            _emit(row, rows, _sink, _done)
-            print(f"  {combo:7s} [probe] {regime:<7s} subj_auc={few.get('subject', {}).get('roc_auc'):.3f}  ±{row.get('subject_roc_auc_std', 0):.3f}")
+                y_labels = ws.y
+                group_arr = None
+                few_shot_fr_group = None
+                subject_level = True
 
-        # --- fine-tune (encoder updated per fold) ---
-        if adapter.supports_finetune:
-            ran_ft = False
-            for k in few_shot_ks:
-                regime = "full" if k is None else f"few{k}"
-                if (name, combo, "finetune", regime) in _done:
-                    print(f"  {combo:7s} [ft]    {regime:<7s} skipped (already in results)")
-                    continue
-                epoch_cb = _make_epoch_log_fn(name, combo, regime)
-                ft_few = run_finetune(adapter, ws.X, ws.y, ws.subject, n_folds, seed,
-                                      few_shot_subjects=k, n_epochs=ft_epochs,
-                                      lr=ft_lr, batch_size=ft_bs,
-                                      epoch_log_fn=epoch_cb)
-                if ft_few.get("subject_oof"):
-                    _wb_curve_data[(name, combo, "finetune", regime)] = ft_few["subject_oof"]
-                row = {"model": name, "combo": combo, "eval_type": "finetune", "regime": regime, **_flatten(ft_few)}
-                _emit(row, rows, _sink, _done)
-                print(f"  {combo:7s} [ft]    {regime:<7s} subj_auc={ft_few.get('subject', {}).get('roc_auc')}")
-                ran_ft = True
-            if ran_ft:
-                adapter.reset()  # restore pretrained weights before next combo
+            # --- linear probe (frozen features) ---
+            if "linear_probe" in eval_types:
+                # Skip scratch models as they have random features
+                if adapter.is_scratch:
+                    print(f"  [{downstream_task}] {combo:7s} [probe] skipped (scratch model)")
+                for k in ([] if adapter.is_scratch else few_shot_ks):
+                    regime = "full" if k is None else f"few{k}"
+                    if (name, combo, "linear_probe", regime, downstream_task) in _done:
+                        print(f"  [{downstream_task}] {combo:7s} [probe] {regime:<7s} skipped (already in results)")
+                        continue
+                    if feats is None:
+                        feats = adapter.extract_features(ws.X)
+                        # Logging the embedding plot once per model (skipped
+                        # for adapters like handcrafted with no learned
+                        # representation -- plotting fixed stats as an
+                        # "embedding" would be misleading).
+                        if not _frozen_emb_logged and adapter.plot_embeddings:
+                            _log_embedding_plot(feats, ws.y, ws.subject,
+                                                task=ws.task, model_name=name,
+                                                combo=combo, tag="frozen")
+                            _log_cluster_diagnostics(feats, ws.y, ws.subject,
+                                                     task=ws.task, model_name=name,
+                                                     combo=combo, tag="frozen")
+                        _frozen_emb_logged = True
+                    if k is None:
+                        few = run_probe(feats, y_labels, ws.subject, n_folds, seed,
+                                        few_shot_subjects=None, subject_level=subject_level)
+                        if few.get("subject_oof"):
+                            _wb_curve_data[(name, combo, "linear_probe", regime, downstream_task)] = few["subject_oof"]
+                    else:
+                        seed_runs = [
+                            run_probe(feats, y_labels, ws.subject, n_folds, seed + s,
+                                      few_shot_subjects=k, subject_level=subject_level,
+                                      group=group_arr, few_shot_fr_group=few_shot_fr_group)
+                            for s in range(n_few_seeds)
+                        ]
+                        few = _merge_seed_results(seed_runs)
+                        if seed_runs[0].get("subject_oof"):
+                            _wb_curve_data[(name, combo, "linear_probe", regime, downstream_task)] = seed_runs[0]["subject_oof"]
+                    if few.get("fold_subject_roc_aucs"):
+                        _wb_fold_aucs[(name, combo, "linear_probe", regime, downstream_task)] = {
+                            "roc_auc": few["fold_subject_roc_aucs"],
+                            "pr_auc":  few.get("fold_subject_pr_aucs", []),
+                        }
+                    row = {"model": name, "combo": combo, "downstream_task": downstream_task,
+                           "eval_type": "linear_probe", "regime": regime, **_flatten(few)}
+                    _emit(row, rows, _sink, _done)
+                    subj_auc = few.get("subject", {}).get("roc_auc")
+                    auc_str = f"{subj_auc:.3f}" if subj_auc is not None else "n/a"
+                    print(f"  [{downstream_task}] {combo:7s} [probe] {regime:<7s} "
+                          f"subj_auc={auc_str}  ±{row.get('subject_roc_auc_std', 0):.3f}")
+
+            # --- fine-tune variants (ft_full / ft_head_only / ft_last_block) ---
+            _FT_MODES = {
+                "ft_full":      "full",
+                "ft_head_only": "head",
+                "ft_last_block": "last",
+            }
+            ft_variants = [et for et in eval_types if et in _FT_MODES]
+            if ft_variants and adapter.supports_finetune:
+                ran_ft = False
+                ft_ks = [None] if adapter.is_scratch else few_shot_ks
+                for ft_variant in ft_variants:
+                    ft_mode = _FT_MODES[ft_variant]
+                    for k in ft_ks:
+                        regime = "full" if k is None else f"few{k}"
+                        if (name, combo, ft_variant, regime, downstream_task) in _done:
+                            print(f"  [{downstream_task}] {combo:7s} [{ft_variant}] "
+                                  f"{regime:<7s} skipped (already in results)")
+                            continue
+                        epoch_cb = _make_epoch_log_fn(name, combo, regime,
+                                                      eval_type=ft_variant)
+                        want_oof_feats = (k is None)
+                        ft_few = run_finetune(adapter, ws.X, y_labels, ws.subject, n_folds, seed,
+                                              few_shot_subjects=k, subject_level=subject_level,
+                                              n_epochs=ft_epochs, lr=ft_lr, batch_size=ft_bs,
+                                              epoch_log_fn=epoch_cb,
+                                              group=group_arr, few_shot_fr_group=few_shot_fr_group,
+                                              return_oof_feats=want_oof_feats,
+                                              finetune_mode=ft_mode)
+                        if ft_few.get("subject_oof"):
+                            _wb_curve_data[(name, combo, ft_variant, regime, downstream_task)] = ft_few["subject_oof"]
+                        if ft_few.get("fold_subject_roc_aucs"):
+                            _wb_fold_aucs[(name, combo, ft_variant, regime, downstream_task)] = {
+                                "roc_auc": ft_few["fold_subject_roc_aucs"],
+                                "pr_auc":  ft_few.get("fold_subject_pr_aucs", []),
+                            }
+                        row = {"model": name, "combo": combo, "downstream_task": downstream_task,
+                               "eval_type": ft_variant, "regime": regime, **_flatten(ft_few)}
+                        _emit(row, rows, _sink, _done)
+                        ft_subj_auc = ft_few.get("subject", {}).get("roc_auc")
+                        ft_auc_str = f"{ft_subj_auc:.3f}" if ft_subj_auc is not None else "n/a"
+                        print(f"  [{downstream_task}] {combo:7s} [{ft_variant}] {regime:<7s} "
+                              f"subj_auc={ft_auc_str}  ±{row.get('subject_roc_auc_std', 0):.3f}")
+                        if want_oof_feats and ft_few.get("oof_feats") is not None:
+                            d = ft_few["oof_done"]
+                            _log_embedding_plot(
+                                ft_few["oof_feats"][d], ws.y[d], ws.subject[d],
+                                task=ws.task[d] if ws.task is not None else None,
+                                model_name=name, combo=combo,
+                                tag=f"finetuned_{ft_variant}_{regime}",
+                            )
+                            _log_cluster_diagnostics(
+                                ft_few["oof_feats"][d], ws.y[d], ws.subject[d],
+                                task=ws.task[d] if ws.task is not None else None,
+                                model_name=name, combo=combo,
+                                tag=f"finetuned_{ft_variant}_{regime}",
+                            )
+                        ran_ft = True
+                if ran_ft:
+                    adapter.reset()  # restore pretrained weights before next downstream_task
+                    feats = None     # re-extract frozen feats after reset
 
     return rows
 
@@ -266,22 +744,34 @@ def evaluate_model(name, adapter, records, cfg, sink=None, done: set | None = No
 def build_adapters(cfg, models, args):
     rate = cfg["signal"]["native_rate_hz"]
     reg = {}
-    if "unimts" in models:
-        from .models.unimts_adapter import UniMTSAdapter
-        reg["unimts"] = UniMTSAdapter(rate, repo_dir=args.unimts_repo,
-                                      checkpoint=args.unimts_ckpt, device=args.device)
-    if "sslwearables" in models:
-        from .models.ssl_wearables_adapter import SSLWearablesAdapter
-        for tracker in ("head", "left", "right"):
-            adapter = SSLWearablesAdapter(rate, tracker=tracker, device=args.device)
-            adapter.name = f"sslwearables_{tracker}"
-            reg[f"sslwearables_{tracker}"] = adapter
-    if "imagebind" in models:
-        from .models.imagebind_adapter import ImageBindAdapter
-        reg["imagebind"] = ImageBindAdapter(rate, device=args.device)
-    if "moment" in models:
-        from .models.moment_adapter import MomentAdapter
-        reg["moment"] = MomentAdapter(rate, device=args.device)
+    for key in models:
+        pretrained = not key.endswith("_scratch")
+        base = key[: -len("_scratch")] if not pretrained else key
+
+        if base == "unimts":
+            from .models.unimts_adapter import UniMTSAdapter
+            reg[key] = UniMTSAdapter(rate, repo_dir=args.unimts_repo,
+                                     checkpoint=args.unimts_ckpt, device=args.device,
+                                     pretrained=pretrained)
+        elif base == "sslwearables":
+            from .models.ssl_wearables_adapter import SSLWearablesAdapter
+            for tracker in ("head", "left", "right"):
+                name = f"{key}_{tracker}"
+                a = SSLWearablesAdapter(rate, tracker=tracker, device=args.device,
+                                        pretrained=pretrained)
+                a.name = name
+                reg[name] = a
+        elif base == "imagebind":
+            from .models.imagebind_adapter import ImageBindAdapter
+            reg[key] = ImageBindAdapter(rate, device=args.device, pretrained=pretrained)
+        elif base == "moment":
+            from .models.moment_adapter import MomentAdapter
+            reg[key] = MomentAdapter(rate, device=args.device, pretrained=pretrained)
+        elif key == "handcrafted":
+            from .models.handcrafted_adapter import HandcraftedAdapter
+            reg[key] = HandcraftedAdapter(rate)
+        else:
+            raise ValueError(f"Unknown model: {key!r}")
     return reg
 
 
@@ -289,7 +779,8 @@ def best_discriminator(rows):
     """Per model, the task combo with the highest subject-level ROC-AUC (full)."""
     best = {}
     for r in rows:
-        if r["regime"] != "full" or not r["combo"].startswith("task"):
+        combo = r.get("combo")
+        if r.get("regime") != "full" or not combo or not combo.startswith("task"):
             continue
         auc = r.get("subject_roc_auc")
         if auc is None:
@@ -305,12 +796,31 @@ def run(cfg, models, args) -> list[dict]:
     records = prepare_derived_records(cfg)
     adapters = build_adapters(cfg, models, args)
     sink, close, path, done = _open_sink(args.output)
+    downstream_tasks = tuple(getattr(args, "downstream_tasks", ["injury_vs_healthy"]))
+
+    # Transfer sink is only opened when task_recognition is requested; the
+    # results go to a separate file because the column schema differs.
+    run_transfer = "task_recognition" in downstream_tasks
+    if run_transfer:
+        tr_sink, tr_close, tr_path, tr_done = _open_transfer_sink(args.output)
+    else:
+        tr_sink = tr_close = tr_path = None
+        tr_done = set()
+
+    eval_types = tuple(getattr(args, "eval_types", ["linear_probe", "ft_full", "ft_head_only", "ft_last_block"]))
+
     all_rows = []
     try:
         for name, adapter in adapters.items():
-            all_rows += evaluate_model(name, adapter, records, cfg, sink=sink, done=done)
+            all_rows += evaluate_model(name, adapter, records, cfg, sink=sink, done=done,
+                                       downstream_tasks=downstream_tasks,
+                                       eval_types=eval_types,
+                                       transfer_sink=tr_sink, transfer_done=tr_done)
+            _log_live_summary_table(all_rows)
     finally:
         close()
+        if tr_close is not None:
+            tr_close()
     # Re-read the full CSV so write_results has all rows, including ones
     # skipped this run because they already existed from a prior run.
     if os.path.exists(path):
@@ -348,6 +858,14 @@ def _log_wandb_charts(rows: list, epoch_rows: list, csv_path: str):
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
+    # Drop malformed/legacy rows (e.g. from concurrent writes corrupting a
+    # line in results.csv) rather than let one bad row crash end-of-run
+    # reporting after all the real evaluation work already succeeded.
+    n_before = len(rows)
+    rows = [r for r in rows if r.get("model") and r.get("eval_type")]
+    if len(rows) != n_before:
+        print(f"[wandb] dropped {n_before - len(rows)} malformed row(s) from results.csv")
+
     # 1. Full results table
     keys = sorted({k for r in rows for k in r})
     front = ["model", "combo", "eval_type", "regime", "n_eval"]
@@ -364,21 +882,28 @@ def _log_wandb_charts(rows: list, epoch_rows: list, csv_path: str):
                 and (combo is None or r.get("combo") == combo)]
 
     def _fig_to_wandb(fig):
+        from PIL import Image as _PILImage
         buf = io.BytesIO()
         fig.savefig(buf, format="png", dpi=150, bbox_inches="tight")
         buf.seek(0)
         plt.close(fig)
-        return _wandb.Image(buf)
+        return _wandb.Image(_PILImage.open(buf))
 
     models = sorted({r["model"] for r in rows})
     combos = sorted({r["combo"] for r in rows})
     colors = plt.cm.tab10.colors
 
-    # 2. Model comparison bar charts with error bars (probe and finetune)
-    for eval_type, chart_key, title in [
-        ("linear_probe", "model_comparison_probe", "Full-shot linear probe"),
-        ("finetune",     "model_comparison_finetune", "Full-shot finetune"),
-    ]:
+    # 2. Model comparison bar charts with error bars (one chart per eval_type present)
+    _all_eval_types = sorted({r.get("eval_type") for r in rows if r.get("eval_type")})
+    _et_labels = {
+        "linear_probe": "Full-shot linear probe",
+        "ft_full":      "Full-shot ft_full (all weights)",
+        "ft_head_only": "Full-shot ft_head_only (frozen encoder)",
+        "ft_last_block": "Full-shot ft_last_block (last block only)",
+    }
+    for eval_type in _all_eval_types:
+        title = _et_labels.get(eval_type, f"Full-shot {eval_type}")
+        chart_key = f"model_comparison_{eval_type}"
         data = _filter(eval_type, "full")
         data = [r for r in data if r.get("subject_roc_auc") is not None]
         if not data:
@@ -386,7 +911,6 @@ def _log_wandb_charts(rows: list, epoch_rows: list, csv_path: str):
         mdls = [r["model"] for r in data]
         x = list(range(len(mdls)))
         width = max(4, len(mdls) * 1.3)
-
         fig, (ax_roc, ax_pr) = plt.subplots(1, 2, figsize=(width * 2, 5))
         for ax, metric, std_key, label, color in [
             (ax_roc, "subject_roc_auc", "subject_roc_auc_std", "ROC-AUC", "#4C72B0"),
@@ -406,31 +930,43 @@ def _log_wandb_charts(rows: list, epoch_rows: list, csv_path: str):
         fig.tight_layout()
         _wandb.log({chart_key: _fig_to_wandb(fig)})
 
-    # 3. Few-shot learning curves with shaded confidence bands (ROC-AUC + PR-AUC)
+    # 3. Few-shot learning curves — all eval types with distinct styles, ±1 SD bands
     few_regimes = [("few1", 1), ("few3", 3), ("few5", 5), ("few10", 10), ("full", 40)]
+    _et_styles = {
+        "linear_probe":  ("-",   0.15, "o"),
+        "ft_full":       ("--",  0.10, "s"),
+        "ft_head_only":  ("-.",  0.10, "^"),
+        "ft_last_block": (":",   0.10, "D"),
+    }
     for combo in combos:
         fig, (ax_roc, ax_pr) = plt.subplots(1, 2, figsize=(14, 5))
         plotted = False
         for i, model in enumerate(models):
             color = colors[i % len(colors)]
-            for ax, metric, std_key, ylabel in [
-                (ax_roc, "subject_roc_auc", "subject_roc_auc_std", "Subject ROC-AUC"),
-                (ax_pr,  "subject_pr_auc",  "subject_pr_auc_std",  "Subject PR-AUC"),
+            for ax, metric, std_key in [
+                (ax_roc, "subject_roc_auc", "subject_roc_auc_std"),
+                (ax_pr,  "subject_pr_auc",  "subject_pr_auc_std"),
             ]:
-                xs, ys, errs = [], [], []
-                for regime, k in few_regimes:
-                    match = _filter("linear_probe", regime, model=model, combo=combo)
-                    if match and match[0].get(metric) is not None:
-                        xs.append(k)
-                        ys.append(match[0][metric])
-                        errs.append(match[0].get(std_key) or 0.0)
-                if len(xs) < 2:
-                    continue
-                ax.plot(xs, ys, marker="o", label=model, color=color)
-                ax.fill_between(xs,
-                                [y - e for y, e in zip(ys, errs)],
-                                [y + e for y, e in zip(ys, errs)],
-                                alpha=0.15, color=color)
+                for eval_type in _all_eval_types:
+                    ls, alpha, marker = _et_styles.get(eval_type, ("--", 0.10, "x"))
+                    xs, ys, errs = [], [], []
+                    for regime, k in few_regimes:
+                        match = _filter(eval_type, regime, model=model, combo=combo)
+                        if match and match[0].get(metric) is not None:
+                            xs.append(k)
+                            ys.append(match[0][metric])
+                            errs.append(match[0].get(std_key) or 0.0)
+                    if len(xs) < 2:
+                        continue
+                    short = {"linear_probe": "probe",
+                             "ft_full": "ft_full", "ft_head_only": "ft_head",
+                             "ft_last_block": "ft_last"}.get(eval_type, eval_type)
+                    ax.plot(xs, ys, marker=marker, linestyle=ls,
+                            label=f"{model} ({short})", color=color)
+                    ax.fill_between(xs,
+                                    [y - e for y, e in zip(ys, errs)],
+                                    [y + e for y, e in zip(ys, errs)],
+                                    alpha=alpha, color=color)
             plotted = True
         if plotted:
             for ax, ylabel in [(ax_roc, "Subject ROC-AUC"), (ax_pr, "Subject PR-AUC")]:
@@ -440,37 +976,40 @@ def _log_wandb_charts(rows: list, epoch_rows: list, csv_path: str):
                 ax.set_xlabel("N labelled subjects per class")
                 ax.set_ylabel(ylabel)
                 ax.set_ylim(0, 1.05)
-                ax.axhline(0.5, color="gray", linestyle="--", linewidth=0.8)
-                ax.legend()
+                ax.axhline(0.5, color="gray", linestyle="--", linewidth=0.8, label="chance")
+                ax.legend(fontsize=7)
             fig.suptitle(f"Few-shot curve ({combo})  ±1 SD")
             fig.tight_layout()
             _wandb.log({f"few_shot_curve/{combo}": _fig_to_wandb(fig)})
         else:
             plt.close(fig)
 
-    # 4. Probe vs finetune delta bar chart with error bars (ROC-AUC + PR-AUC)
-    delta_entries = []
-    for model in models:
-        for combo in combos:
-            probe = _filter("linear_probe", "full", model=model, combo=combo)
-            ft    = _filter("finetune",     "full", model=model, combo=combo)
-            if not probe or not ft:
-                continue
-            entry = {"model": model, "combo": combo}
-            for metric, std_key in [
-                ("subject_roc_auc", "subject_roc_auc_std"),
-                ("subject_pr_auc",  "subject_pr_auc_std"),
-            ]:
-                p_val = probe[0].get(metric)
-                f_val = ft[0].get(metric)
-                if p_val is not None and f_val is not None:
-                    p_std = probe[0].get(std_key) or 0.0
-                    f_std = ft[0].get(std_key) or 0.0
-                    entry[f"delta_{metric}"] = round(f_val - p_val, 4)
-                    entry[f"delta_{metric}_std"] = round(float(np.sqrt(p_std**2 + f_std**2)), 4)
-            if "delta_subject_roc_auc" in entry or "delta_subject_pr_auc" in entry:
-                delta_entries.append(entry)
-    if delta_entries:
+    # 4. Probe vs ft_* delta bar charts — one chart per ft variant vs linear_probe
+    _ft_variants_present = [et for et in _all_eval_types if et != "linear_probe"]
+    for ft_variant in _ft_variants_present:
+        delta_entries = []
+        for model in models:
+            for combo in combos:
+                probe = _filter("linear_probe", "full", model=model, combo=combo)
+                ft    = _filter(ft_variant,     "full", model=model, combo=combo)
+                if not probe or not ft:
+                    continue
+                entry = {"model": model, "combo": combo}
+                for metric, std_key in [
+                    ("subject_roc_auc", "subject_roc_auc_std"),
+                    ("subject_pr_auc",  "subject_pr_auc_std"),
+                ]:
+                    p_val = probe[0].get(metric)
+                    f_val = ft[0].get(metric)
+                    if p_val is not None and f_val is not None:
+                        p_std = probe[0].get(std_key) or 0.0
+                        f_std = ft[0].get(std_key) or 0.0
+                        entry[f"delta_{metric}"] = round(f_val - p_val, 4)
+                        entry[f"delta_{metric}_std"] = round(float(np.sqrt(p_std**2 + f_std**2)), 4)
+                if "delta_subject_roc_auc" in entry or "delta_subject_pr_auc" in entry:
+                    delta_entries.append(entry)
+        if not delta_entries:
+            continue
         mdls = [f"{e['model']}\n{e['combo']}" for e in delta_entries]
         x = list(range(len(mdls)))
         fig, (ax_roc, ax_pr) = plt.subplots(1, 2, figsize=(max(8, len(mdls) * 2.6), 5))
@@ -489,18 +1028,18 @@ def _log_wandb_charts(rows: list, epoch_rows: list, csv_path: str):
             ax.set_xticklabels(mdls, rotation=30, ha="right")
             ax.set_ylabel(ylabel)
             ax.axhline(0, color="black", linewidth=0.8)
-            ax.set_title(f"Finetune − Probe: {title}  ±propagated SD")
+            ax.set_title(f"{ft_variant} − probe: {title}  ±propagated SD")
         fig.tight_layout()
-        _wandb.log({"probe_vs_finetune_delta": _fig_to_wandb(fig)})
+        _wandb.log({f"probe_vs_{ft_variant}_delta": _fig_to_wandb(fig)})
 
-    # 5. ROC and PR curves per model (full-shot, both eval types) with chance line
+    # 5. ROC and PR curves per model (full-shot, one chart per eval type) with chance line
     from sklearn.metrics import roc_curve as _roc_sk
     from sklearn.metrics import precision_recall_curve as _prc_sk
     from sklearn.metrics import auc as _auc_fn
-    for eval_type in ("linear_probe", "finetune"):
+    for eval_type in _all_eval_types:
         items = sorted(
-            [(m, oof) for (m, c, et, r), oof in _wb_curve_data.items()
-             if et == eval_type and r == "full"],
+            [(m, oof) for (m, c, et, r, dt), oof in _wb_curve_data.items()
+             if et == eval_type and r == "full" and dt == "injury_vs_healthy"],
             key=lambda x: x[0],
         )
         if not items:
@@ -543,10 +1082,10 @@ def _log_wandb_charts(rows: list, epoch_rows: list, csv_path: str):
         _wandb.log({f"roc_pr_curves/{eval_type}": _fig_to_wandb(fig)})
 
     # 6. Per-subject score distribution — strip plot + filterable table
-    for eval_type in ("linear_probe", "finetune"):
+    for eval_type in _all_eval_types:
         items = sorted(
-            [(m, oof) for (m, c, et, r), oof in _wb_curve_data.items()
-             if et == eval_type and r == "full"],
+            [(m, oof) for (m, c, et, r, dt), oof in _wb_curve_data.items()
+             if et == eval_type and r == "full" and dt == "injury_vs_healthy"],
             key=lambda x: x[0],
         )
         if not items:
@@ -610,8 +1149,14 @@ def _log_wandb_charts(rows: list, epoch_rows: list, csv_path: str):
     # 7. Calibration: reliability diagrams + ECE comparison
     from sklearn.calibration import calibration_curve as sklearn_cal_curve
 
-    # Reliability diagrams — one subplot per model, probe and finetune overlaid
-    full_models = sorted({m for (m, c, et, r) in _wb_curve_data if r == "full"})
+    # Reliability diagrams — one subplot per model, all eval types overlaid
+    _cal_palette = {
+        "linear_probe":  ("#4C72B0", "-"),
+        "ft_full":       ("#DD8452", "--"),
+        "ft_head_only":  ("#2ecc71", "-."),
+        "ft_last_block": ("#e74c3c", ":"),
+    }
+    full_models = sorted({m for (m, c, et, r, dt) in _wb_curve_data if r == "full"})
     if full_models:
         n = len(full_models)
         fig, axes = plt.subplots(1, n, figsize=(max(6, n * 3.5), 4), sharey=True)
@@ -619,11 +1164,9 @@ def _log_wandb_charts(rows: list, epoch_rows: list, csv_path: str):
             axes = [axes]
         for ax, model in zip(axes, full_models):
             ax.plot([0, 1], [0, 1], "k--", linewidth=0.8, label="perfect")
-            for eval_type, color, ls in [
-                ("linear_probe", "#4C72B0", "-"),
-                ("finetune",     "#DD8452", "--"),
-            ]:
-                oof = _wb_curve_data.get((model, "all", eval_type, "full"))
+            for eval_type in _all_eval_types:
+                color, ls = _cal_palette.get(eval_type, ("#888888", "--"))
+                oof = _wb_curve_data.get((model, "all", eval_type, "full", "injury_vs_healthy"))
                 if oof is None:
                     continue
                 y_true = np.array(oof["y_true"])
@@ -645,7 +1188,7 @@ def _log_wandb_charts(rows: list, epoch_rows: list, csv_path: str):
         fig.tight_layout()
         _wandb.log({"calibration/reliability_diagram": _fig_to_wandb(fig)})
 
-    # ECE bar chart — probe vs finetune grouped bars per model
+    # ECE bar chart — all eval types as grouped bars per model
     ece_data = {}
     for r in rows:
         if r.get("regime") != "full" or r.get("subject_ece") is None:
@@ -653,27 +1196,29 @@ def _log_wandb_charts(rows: list, epoch_rows: list, csv_path: str):
         ece_data.setdefault(r["model"], {})[r["eval_type"]] = r["subject_ece"]
     if ece_data:
         ece_models = sorted(ece_data)
-        x = np.arange(len(ece_models))
-        width = 0.35
-        fig, ax = plt.subplots(figsize=(max(5, len(ece_models) * 1.8), 4))
-        for offset, (et, color, label) in enumerate([
-            ("linear_probe", "#4C72B0", "linear probe"),
-            ("finetune",     "#DD8452", "finetune"),
-        ]):
-            vals = [ece_data[m].get(et) or 0.0 for m in ece_models]
-            ax.bar(x + (offset - 0.5) * width, vals, width,
-                   label=label, color=color, alpha=0.85)
-        ax.set_xticks(x)
-        ax.set_xticklabels(ece_models, rotation=30, ha="right")
-        ax.set_ylabel("ECE  (lower = better calibrated)")
-        ax.set_title("Expected Calibration Error — probe vs finetune  (full-shot)")
-        ax.legend()
-        fig.tight_layout()
-        _wandb.log({"calibration/ece_comparison": _fig_to_wandb(fig)})
+        ece_ets = [et for et in _all_eval_types if any(et in ece_data[m] for m in ece_models)]
+        n_ets = len(ece_ets)
+        if n_ets:
+            x = np.arange(len(ece_models))
+            width = 0.8 / max(n_ets, 1)
+            fig, ax = plt.subplots(figsize=(max(5, len(ece_models) * 1.8 + n_ets), 4))
+            ece_colors = plt.cm.tab10(np.linspace(0, 0.9, n_ets))
+            for i, et in enumerate(ece_ets):
+                offset = (i - n_ets / 2 + 0.5) * width
+                vals = [ece_data[m].get(et) or 0.0 for m in ece_models]
+                ax.bar(x + offset, vals, width, label=et.replace("_", " "),
+                       color=ece_colors[i], alpha=0.85)
+            ax.set_xticks(x)
+            ax.set_xticklabels(ece_models, rotation=30, ha="right")
+            ax.set_ylabel("ECE  (lower = better calibrated)")
+            ax.set_title("Expected Calibration Error — all eval types  (full-shot)")
+            ax.legend(fontsize=8)
+            fig.tight_layout()
+            _wandb.log({"calibration/ece_comparison": _fig_to_wandb(fig)})
 
     # 9. Epoch loss table (train + val metrics, best epoch flagged)
     if epoch_rows:
-        ep_cols = ["model", "combo", "regime", "fold", "epoch",
+        ep_cols = ["model", "combo", "eval_type", "regime", "fold", "epoch",
                    "train_loss", "val_loss", "val_auc", "is_best"]
         ep_table = _wandb.Table(
             columns=ep_cols,
@@ -684,35 +1229,45 @@ def _log_wandb_charts(rows: list, epoch_rows: list, csv_path: str):
     # 10. Post-run epoch curve figure: train loss + val loss + val AUC per fold,
     #     best epoch marked with a vertical line per fold.
     if epoch_rows:
-        import pandas as pd
-        ep_df = pd.DataFrame(epoch_rows)
-        has_val = "val_loss" in ep_df.columns and ep_df["val_loss"].notna().any()
-        for (model, combo, regime), grp in ep_df.groupby(["model", "combo", "regime"]):
-            folds = sorted(grp["fold"].unique())
+        has_val = any(r.get("val_loss") is not None for r in epoch_rows)
+        # group by (model, combo, regime) using plain dicts
+        groups: dict = {}
+        for r in epoch_rows:
+            key = (r["model"], r["combo"], r["regime"])
+            groups.setdefault(key, []).append(r)
+
+        for (model, combo, regime), grp in groups.items():
+            folds = sorted({r["fold"] for r in grp})
             n_rows = 2 if has_val else 1
             fig, axes = plt.subplots(n_rows, 1, figsize=(9, 4 * n_rows), sharex=True)
             if n_rows == 1:
                 axes = [axes]
-            colors = plt.cm.tab10(np.linspace(0, 0.9, len(folds)))
+            colors = plt.cm.tab10(np.linspace(0, 0.9, max(len(folds), 1)))
             for fold_i, color in zip(folds, colors):
-                fold_grp = grp[grp["fold"] == fold_i].sort_values("epoch")
-                eps = fold_grp["epoch"].values + 1
-                axes[0].plot(eps, fold_grp["train_loss"].values,
-                             color=color, lw=1.5, label=f"fold {fold_i} train")
-                if has_val and "val_loss" in fold_grp.columns:
-                    vl = fold_grp["val_loss"].values
-                    if not np.all(np.isnan(vl.astype(float))):
+                fold_rows = sorted(
+                    [r for r in grp if r["fold"] == fold_i],
+                    key=lambda r: r["epoch"],
+                )
+                eps = np.array([r["epoch"] + 1 for r in fold_rows])
+                train_losses = np.array([r.get("train_loss") or float("nan")
+                                         for r in fold_rows], dtype=float)
+                axes[0].plot(eps, train_losses, color=color, lw=1.5,
+                             label=f"fold {fold_i} train")
+                if has_val:
+                    vl = np.array([r.get("val_loss") or float("nan")
+                                   for r in fold_rows], dtype=float)
+                    if not np.all(np.isnan(vl)):
                         axes[0].plot(eps, vl, color=color, lw=1.5,
                                      linestyle="--", label=f"fold {fold_i} val")
-                        if n_rows > 1 and "val_auc" in fold_grp.columns:
-                            va = fold_grp["val_auc"].values
-                            if not np.all(np.isnan(va.astype(float))):
+                        if n_rows > 1:
+                            va = np.array([r.get("val_auc") or float("nan")
+                                           for r in fold_rows], dtype=float)
+                            if not np.all(np.isnan(va)):
                                 axes[1].plot(eps, va, color=color, lw=1.5,
                                              label=f"fold {fold_i}")
-                        # mark best epoch
-                        best_mask = fold_grp["is_best"].values
-                        if best_mask is not None and np.any(best_mask):
-                            best_ep = int(fold_grp.loc[fold_grp["is_best"] == True, "epoch"].iloc[0]) + 1
+                        best_rows = [r for r in fold_rows if r.get("is_best")]
+                        if best_rows:
+                            best_ep = best_rows[0]["epoch"] + 1
                             for ax in axes:
                                 ax.axvline(best_ep, color=color, linestyle=":",
                                            linewidth=0.9, alpha=0.7)
@@ -731,6 +1286,80 @@ def _log_wandb_charts(rows: list, epoch_rows: list, csv_path: str):
             chart_key = f"epoch_curves/{model}/{combo}/{regime}"
             _wandb.log({chart_key: _fig_to_wandb(fig)})
 
+    # 11. Per-fold subject-AUC distribution — strip plot of fold-level AUC values
+    #     per model per eval_type (shows CV stability).
+    _fold_et_colors = plt.cm.tab10(np.linspace(0, 0.9, max(len(_all_eval_types), 1)))
+    _fold_et_color_map = dict(zip(_all_eval_types, _fold_et_colors))
+    for regime in ("full",):
+        for metric_key, ylabel in [("roc_auc", "Subject ROC-AUC"),
+                                    ("pr_auc",  "Subject PR-AUC")]:
+            # Collect (model, vals) per eval_type
+            et_items: dict = {}
+            for eval_type in _all_eval_types:
+                et_items[eval_type] = sorted(
+                    [(m, v[metric_key]) for (m, c, et, r, dt), v in _wb_fold_aucs.items()
+                     if et == eval_type and r == regime and dt == "injury_vs_healthy"
+                     and v.get(metric_key)],
+                    key=lambda x: x[0],
+                )
+            all_mdls = sorted({m for items in et_items.values() for m, _ in items})
+            if not all_mdls:
+                continue
+            n_ets = len(_all_eval_types)
+            fig, ax = plt.subplots(figsize=(max(5, len(all_mdls) * (1.0 + 0.4 * n_ets)), 5))
+            rng_jitter = np.random.default_rng(0)
+            for mdl_i, mdl in enumerate(all_mdls):
+                spacing = 0.7 / max(n_ets, 1)
+                for et_i, eval_type in enumerate(_all_eval_types):
+                    items = et_items[eval_type]
+                    offset = (et_i - n_ets / 2 + 0.5) * spacing
+                    color = _fold_et_color_map[eval_type]
+                    vals = next((v for m, v in items if m == mdl), None)
+                    if vals is None:
+                        continue
+                    xs = mdl_i + offset + rng_jitter.uniform(-0.04, 0.04, len(vals))
+                    lbl = eval_type.replace("_", " ") if mdl_i == 0 else "_nolegend_"
+                    ax.scatter(xs, vals, alpha=0.8, s=50, color=color, label=lbl)
+                    ax.plot([mdl_i + offset - 0.08, mdl_i + offset + 0.08],
+                            [np.mean(vals)] * 2, color=color, lw=2)
+            ax.set_xticks(range(len(all_mdls)))
+            ax.set_xticklabels(all_mdls, rotation=30, ha="right")
+            ax.set_ylim(0, 1.05)
+            ax.axhline(0.5, color="gray", linestyle="--", linewidth=0.8)
+            ax.set_ylabel(ylabel)
+            ax.set_title(f"Per-fold {ylabel} — {regime}  (each dot = 1 fold, bar = mean)")
+            ax.legend(fontsize=7)
+            fig.tight_layout()
+            _wandb.log({f"fold_auc_dist/{regime}/{metric_key}": _fig_to_wandb(fig)})
+
+    # 12. Cluster diagnostics comparison — n_clusters and noise_frac side by
+    #     side across every model that has a clustering entry, one chart per
+    #     tag present (frozen, finetuned_ft_full_full, ...).
+    _diag_tags = sorted({tag for (_, _, tag) in _wb_cluster_diag})
+    for tag in _diag_tags:
+        items = sorted(
+            [(m, v) for (m, c, t), v in _wb_cluster_diag.items() if t == tag],
+            key=lambda x: x[0],
+        )
+        if not items:
+            continue
+        mdls = [m for m, _ in items]
+        x = np.arange(len(mdls))
+        fig, (ax_nc, ax_nf) = plt.subplots(1, 2, figsize=(max(8, len(mdls) * 1.6), 4.5))
+        ax_nc.bar(x, [v["n_clusters"] for _, v in items], color="#4C72B0", alpha=0.85)
+        ax_nc.set_ylabel("n_clusters")
+        ax_nc.set_title("Clusters found (HDBSCAN, unsupervised)")
+        ax_nf.bar(x, [v["noise_frac"] for _, v in items], color="#DD8452", alpha=0.85)
+        ax_nf.set_ylabel("noise_frac")
+        ax_nf.set_ylim(0, 1.05)
+        ax_nf.set_title("Fraction of points unclustered")
+        for ax in (ax_nc, ax_nf):
+            ax.set_xticks(x)
+            ax.set_xticklabels(mdls, rotation=30, ha="right")
+        fig.suptitle(f"Cluster diagnostics — {tag}")
+        fig.tight_layout()
+        _wandb.log({f"cluster_diag_comparison/{tag}": _fig_to_wandb(fig)})
+
 
 def main():
     global _wandb
@@ -738,16 +1367,31 @@ def main():
     ap.add_argument("--config", default=os.path.join(os.path.dirname(__file__),
                                                      "config.yaml"))
     ap.add_argument("--models", nargs="+",
-                    default=["sslwearables", "moment", "unimts", "imagebind"])
+                    default=["unimts", "unimts_scratch",
+                             "sslwearables", "sslwearables_scratch",
+                             "moment", "moment_scratch",
+                             "imagebind", "imagebind_scratch",
+                             "handcrafted"])
     ap.add_argument("--device", default="cpu")
     ap.add_argument("--unimts_repo", default="benchmarking/external/UniMTS")
     ap.add_argument("--unimts_ckpt",
                     default="benchmarking/external/UniMTS/checkpoint/UniMTS.pth")
     ap.add_argument("--output", default="benchmarking/results")
+    ap.add_argument("--downstream_tasks", nargs="+", default=["injury_vs_healthy"],
+                    choices=["injury_vs_healthy", "task_recognition"],
+                    help="Downstream tasks to evaluate (default: injury_vs_healthy)")
+    ap.add_argument("--eval_types", nargs="+",
+                    default=["linear_probe", "ft_full", "ft_head_only", "ft_last_block"],
+                    choices=["linear_probe", "ft_full", "ft_head_only", "ft_last_block"],
+                    help="Eval types to run. 'ft_full' = all encoder weights; "
+                         "'ft_last_block' = freeze all except last block; "
+                         "'ft_head_only' = freeze encoder, only train linear head.")
     ap.add_argument("--wandb", action="store_true", help="log to Weights & Biases")
     ap.add_argument("--wandb_project", default="IMUBFM", help="W&B project name")
     ap.add_argument("--wandb_run", default=None, help="W&B run name (auto-generated if omitted)")
     args = ap.parse_args()
+
+    _load_env_file(os.path.join(os.path.dirname(__file__), "..", ".env.local"))
 
     with open(args.config) as f:
         cfg = yaml.safe_load(f)
@@ -761,6 +1405,7 @@ def main():
             config={
                 # run identity
                 "models":            args.models,
+                "eval_types":        getattr(args, "eval_types", ["linear_probe", "ft_full", "ft_head_only", "ft_last_block"]),
                 "device":            args.device,
                 # cross-validation
                 "n_folds":           cfg["split"]["n_folds"],
@@ -783,6 +1428,14 @@ def main():
                 "data_dir":          cfg["data"]["processed_dir"],
             },
         )
+        # Register few_shot_k as the x-axis for live per-regime curves so W&B
+        # renders a curve (not isolated scalars) as each regime completes.
+        downstream_tasks = getattr(args, "downstream_tasks", ["injury_vs_healthy"])
+        for m in args.models:
+            for dt in downstream_tasks:
+                step_key = f"{m}/{dt}/few_shot_k"
+                _wandb.define_metric(step_key)
+                _wandb.define_metric(f"{m}/{dt}/*", step_metric=step_key)
 
     rows = run(cfg, args.models, args)
     write_results(rows, args.output)

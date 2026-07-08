@@ -28,19 +28,27 @@ class SSLWearablesAdapter(ModelAdapter):
     supports_finetune = True
 
     def __init__(self, native_rate_hz, variant="harnet5", tracker="left",
-                 device="cpu", **kw):
+                 device="cpu", pretrained=True, **kw):
         super().__init__(native_rate_hz, **kw)
         self.variant = variant
-        self.tracker = tracker #TODO:  run it three times with head/left and right
+        self.tracker = tracker
         self.device = device
+        self.pretrained = pretrained
+        self.is_scratch = not pretrained
         self.model = None
 
     def load(self):
         import copy, torch
         self.model = torch.hub.load("OxWearables/ssl-wearables", self.variant,
-                                    class_num=5, pretrained=True)
+                                    class_num=5, pretrained=self.pretrained)
         self.model.eval().to(self.device)
         self._orig_state = copy.deepcopy(self.model.state_dict())
+
+    def _top_parameters(self):
+        """Last block of the feature extractor for freeze-trunk fine-tuning."""
+        enc = getattr(self.model, "feature_extractor", self.model)
+        blocks = list(enc.children())
+        return blocks[-1].parameters() if blocks else enc.parameters()
 
     def _prep(self, X: np.ndarray) -> np.ndarray:
         """Canonical (N, L, C) -> (N, 3, target_len) accel @30Hz, one tracker."""

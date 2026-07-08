@@ -60,21 +60,41 @@ class MomentAdapter(ModelAdapter):
     supports_finetune = True
 
     def __init__(self, native_rate_hz, model_id="AutonLab/MOMENT-1-large",
-                 device="cpu", fill="upsample", **kw):
+                 device="cpu", fill="upsample", pretrained=True, **kw):
         super().__init__(native_rate_hz, **kw)
         self.model_id = model_id
         self.device = device
         self.fill = fill
+        self.pretrained = pretrained
+        self.is_scratch = not pretrained
         self.model = None
 
     def load(self):
-        import copy, torch  # noqa
+        import copy, torch
         from momentfm import MOMENTPipeline
         self.model = MOMENTPipeline.from_pretrained(
             self.model_id, model_kwargs={"task_name": "embedding"})
         self.model.init()
+        if not self.pretrained:
+            # keep architecture, randomise all weights
+            def _rand_init(m):
+                if hasattr(m, "reset_parameters"):
+                    m.reset_parameters()
+            self.model.apply(_rand_init)
+            print("[moment] scratch init — weights randomised")
         self.model.eval().to(self.device)
         self._orig_state = copy.deepcopy(self.model.state_dict())
+
+    def _top_parameters(self):
+        """Last transformer encoder layer + norm for ft_last_block fine-tuning."""
+        try:
+            enc_layers = self.model.encoder.layers
+            if enc_layers and len(enc_layers) > 0:
+                return enc_layers[-1].parameters()
+        except AttributeError:
+            pass
+        blocks = list(self.model.children())
+        return blocks[-1].parameters() if blocks else self.model.parameters()
 
     def _prep_numpy(self, X):
         x_enc, mask = moment_prep(X, self.native_rate_hz, self.fill)

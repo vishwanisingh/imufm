@@ -20,6 +20,8 @@ class ModelAdapter(ABC):
     supports_zeroshot: bool = False     # e.g. UniMTS text alignment
     supports_features: bool = True      # frozen embedding extraction
     supports_finetune: bool = False
+    is_scratch: bool = False            # True = random init; skip probe + few-shot
+    plot_embeddings: bool = True        # False for non-learned features (e.g. handcrafted)
 
     def __init__(self, native_rate_hz: float, channel_names=None, **kwargs):
         self.native_rate_hz = native_rate_hz
@@ -60,11 +62,20 @@ class ModelAdapter(ABC):
         """Iterable of parameters to update during fine-tuning (default: all)."""
         return self.model.parameters()
 
+    def _top_parameters(self):
+        """Last child block of the encoder — override per adapter for ft_last."""
+        blocks = list(self.model.children())
+        return blocks[-1].parameters() if blocks else self.model.parameters()
+
     def fit_finetune(self, X: np.ndarray, y: np.ndarray,
                      seed: int = 42, n_epochs: int = 20,
                      lr: float = 1e-4, batch_size: int = 32,
-                     epoch_log_fn=None, X_val=None, y_val=None):
-        """Reset to pretrained weights, attach a linear head, train end-to-end."""
+                     epoch_log_fn=None, X_val=None, y_val=None,
+                     mode: str = "full"):
+        """Reset to pretrained weights, attach a linear head, train end-to-end.
+
+        mode: 'full' = all encoder params, 'last' = last block only, 'head' = head only.
+        """
         if not hasattr(self, "_orig_state"):
             raise RuntimeError(f"{self.name}.load() must be called before fit_finetune()")
         inputs = self._prep_numpy(X)
@@ -72,12 +83,34 @@ class ModelAdapter(ABC):
         y_val_np = np.asarray(y_val, dtype=np.int64) if y_val is not None else None
         self.model.load_state_dict(self._orig_state)
         self.model.train()
-        self._head = _ft_loop(
-            self._encoder_parameters(), self._encode_tensor, inputs,
+        # Always restore requires_grad before applying mode-specific freezing.
+        for p in self._encoder_parameters():
+            p.requires_grad_(True)
+        if mode == "full":
+            enc_params = list(self._encoder_parameters())
+        elif mode == "last":
+            # Freeze the full encoder, then selectively unfreeze the last block.
+            for p in self._encoder_parameters():
+                p.requires_grad_(False)
+            enc_params = list(self._top_parameters())
+            for p in enc_params:
+                p.requires_grad_(True)
+        elif mode == "head":
+            # Keep encoder completely frozen; only the linear head trains.
+            for p in self._encoder_parameters():
+                p.requires_grad_(False)
+            enc_params = []
+        else:
+            raise ValueError(f"Unknown finetune mode: {mode!r}")
+        self._head, self._classes = _ft_loop(
+            enc_params, self._encode_tensor, inputs,
             np.asarray(y, dtype=np.int64), n_epochs, lr, batch_size, seed, self.device,
             epoch_log_fn=epoch_log_fn,
             inputs_val=inputs_val, y_val=y_val_np,
         )
+        # Restore requires_grad so subsequent calls (probe / next ft variant) work.
+        for p in self._encoder_parameters():
+            p.requires_grad_(True)
         self.model.eval()
 
     def predict_proba(self, X: np.ndarray, batch_size: int = 32) -> np.ndarray:
@@ -103,6 +136,8 @@ class ModelAdapter(ABC):
             self.model.eval()
         if hasattr(self, "_head"):
             del self._head
+        if hasattr(self, "_classes"):
+            del self._classes
 
     # -- legacy alias ---------------------------------------------------------
     def predict(self, X: np.ndarray) -> np.ndarray:
@@ -126,9 +161,13 @@ def _ft_loop(encoder_params, encode_fn, inputs, y,
     import torch
     import torch.nn as nn
 
+    # Remap arbitrary label values (e.g. task ids 1..6) to contiguous 0..n_cls-1
+    # indices — CrossEntropyLoss/bincount both assume 0-indexed class ids, which
+    # breaks for any label space that isn't already 0/1 (e.g. task_recognition).
     classes = np.unique(y)
     n_cls = len(classes)
-    counts = np.bincount(y, minlength=n_cls).clip(1)
+    y_idx = np.searchsorted(classes, y)
+    counts = np.bincount(y_idx, minlength=n_cls).clip(1)
     cw = torch.tensor(len(y) / (n_cls * counts), dtype=torch.float32, device=device)
 
     with torch.no_grad():
@@ -146,7 +185,10 @@ def _ft_loop(encoder_params, encode_fn, inputs, y,
     rng = np.random.default_rng(seed)
     idx = np.arange(len(y))
     val_idx = np.arange(len(y_val)) if y_val is not None else None
+    y_val_idx = np.searchsorted(classes, y_val) if y_val is not None else None
     best_val_loss = float("inf")
+    best_val_metric = -float("inf")  # for val_auc (higher = better)
+    best_state = None                # saved head state at best epoch
 
     head.train()
     for ep in range(n_epochs):
@@ -156,7 +198,7 @@ def _ft_loop(encoder_params, encode_fn, inputs, y,
         for s in range(0, len(idx), batch_size):
             bi = idx[s:s + batch_size]
             tb = tuple(torch.from_numpy(a[bi]).to(device) for a in inputs)
-            yb = torch.from_numpy(y[bi]).to(device)
+            yb = torch.from_numpy(y_idx[bi]).to(device)
             emb = encode_fn(*tb)
             opt.zero_grad()
             loss = loss_fn(head(emb), yb)
@@ -176,7 +218,7 @@ def _ft_loop(encoder_params, encode_fn, inputs, y,
                 for s in range(0, len(val_idx), batch_size):
                     bi = val_idx[s:s + batch_size]
                     tb_v = tuple(torch.from_numpy(a[bi]).to(device) for a in inputs_val)
-                    yb_v = torch.from_numpy(y_val[bi]).to(device)
+                    yb_v = torch.from_numpy(y_val_idx[bi]).to(device)
                     emb_v = encode_fn(*tb_v)
                     logits = head(emb_v)
                     val_loss_sum += loss_fn(logits, yb_v).item()
@@ -185,15 +227,25 @@ def _ft_loop(encoder_params, encode_fn, inputs, y,
             avg_val = val_loss_sum / val_n_batches
             metrics["val_loss"] = round(avg_val, 4)
             all_probs_np = np.concatenate(all_probs)
+            val_auc = None
             try:
                 from sklearn.metrics import roc_auc_score as _rauc
-                if len(np.unique(y_val)) >= 2:
-                    metrics["val_auc"] = round(float(_rauc(y_val, all_probs_np[:, 1])), 4)
+                if len(np.unique(y_val_idx)) >= 2:
+                    val_auc = round(float(_rauc(y_val_idx, all_probs_np[:, 1])), 4)
+                    metrics["val_auc"] = val_auc
             except (ValueError, ImportError):
                 pass
-            is_best = avg_val < best_val_loss
-            if is_best:
-                best_val_loss = avg_val
+            # Save best checkpoint: prefer highest val_auc, fall back to lowest val_loss
+            if val_auc is not None:
+                is_best = val_auc > best_val_metric
+                if is_best:
+                    best_val_metric = val_auc
+                    best_state = {k: v.clone() for k, v in head.state_dict().items()}
+            else:
+                is_best = avg_val < best_val_loss
+                if is_best:
+                    best_val_loss = avg_val
+                    best_state = {k: v.clone() for k, v in head.state_dict().items()}
             metrics["is_best"] = is_best
             head.train()
 
@@ -206,8 +258,13 @@ def _ft_loop(encoder_params, encode_fn, inputs, y,
         if epoch_log_fn is not None:
             epoch_log_fn(ep, metrics)
 
+    # Restore best-epoch checkpoint so OOF predictions reflect the best epoch,
+    # not the potentially over-fit final epoch.
+    if best_state is not None:
+        head.load_state_dict(best_state)
+
     head.eval()
-    return head
+    return head, classes
 
 
 def resample_linear(X: np.ndarray, src_hz: float, dst_hz: float) -> np.ndarray:

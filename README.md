@@ -2,7 +2,7 @@
 
 IMUBFM is a pre-trained model for motion (IMU) time series that
 generalizes across three things existing methods struggle with: **device location**,
-**device mounting orientation**, and **activity type**. # TODO: add all
+**device mounting orientation**, and **activity type**. #TODO: add all
 
 The core idea: there is no large labeled IMU corpus, but there *is* a large corpus of
 text-described human motion *skeletons* (HumanML3D). So IMUBFM

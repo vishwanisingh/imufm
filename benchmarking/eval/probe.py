@@ -16,16 +16,24 @@ from sklearn.metrics import roc_curve as sklearn_roc_curve
 from sklearn.preprocessing import StandardScaler
 
 
-def _ece(y_true, y_prob_pos, n_bins=10) -> float:
-    """Expected Calibration Error (uniform bin width, binary positive class)."""
-    bins = np.linspace(0, 1, n_bins + 1)
-    ece = 0.0
+def _ece(y_true, y_prob_pos, n_bins=5) -> float:
+    """ECE with equal-count (quantile) bins — more stable than uniform bins for
+    small subject counts (~60). Each bin gets n/n_bins samples regardless of the
+    probability distribution, avoiding the sparse-bin instability of uniform ECE."""
     n = len(y_true)
-    for lo, hi in zip(bins[:-1], bins[1:]):
-        mask = (y_prob_pos >= lo) & (y_prob_pos < hi)
-        if mask.sum() == 0:
+    if n == 0:
+        return 0.0
+    y_true = np.asarray(y_true)
+    y_prob_pos = np.asarray(y_prob_pos)
+    order = np.argsort(y_prob_pos)
+    y_s = y_true[order]
+    p_s = y_prob_pos[order]
+    edges = np.round(np.linspace(0, n, n_bins + 1)).astype(int)
+    ece = 0.0
+    for lo, hi in zip(edges[:-1], edges[1:]):
+        if hi == lo:
             continue
-        ece += (mask.sum() / n) * abs(float(y_true[mask].mean()) - float(y_prob_pos[mask].mean()))
+        ece += ((hi - lo) / n) * abs(float(y_s[lo:hi].mean()) - float(p_s[lo:hi].mean()))
     return round(ece, 4)
 
 from .metrics import classification_metrics, aggregate_to_subject
@@ -53,30 +61,50 @@ def _subject_stratified_folds(subject, y, n_folds, seed):
         yield idx[~mask], idx[mask]
 
 
-def _few_shot_subset(train_idx, subject, y, k, seed):
+def _few_shot_subset(train_idx, subject, y, k, seed, group=None, from_group=None):
+    """Pick k subjects for few-shot training.
+
+    If from_group is set (and group array provided), restricts selection to
+    subjects where group==from_group and picks k subjects total (not per class).
+    Used for task_recognition where only healthy-control subjects are used for
+    training regardless of task class.
+    """
     rng = np.random.default_rng(seed)
     subject = np.asarray(subject)
-    keep_subj = set()
-    for c in np.unique(y[train_idx]):
-        subs = sorted({subject[i] for i in train_idx if y[i] == c})
+    if from_group is not None and group is not None:
+        group = np.asarray(group)
+        subs = sorted({subject[i] for i in train_idx if group[i] == from_group})
         rng.shuffle(subs)
-        keep_subj.update(subs[:k])
+        keep_subj = set(subs[:k])
+    else:
+        keep_subj = set()
+        for c in np.unique(y[train_idx]):
+            subs = sorted({subject[i] for i in train_idx if y[i] == c})
+            rng.shuffle(subs)
+            keep_subj.update(subs[:k])
     return np.array([i for i in train_idx if subject[i] in keep_subj])
 
 
 def run_probe(feats, y, subject, n_folds=10, seed=42,
-              few_shot_subjects=None, subject_level=True):
+              few_shot_subjects=None, subject_level=True,
+              group=None, few_shot_fr_group=None):
     """feats: (N, D) frozen embeddings. Returns pooled out-of-fold metrics
-    at window level, and subject level if subject_level=True."""
+    at window level, and subject level if subject_level=True.
+
+    group / few_shot_fr_group: when set, few-shot training is restricted to
+    subjects from that group (e.g. group=ws.y, few_shot_fr_group=0 for
+    task_recognition where only healthy controls are used as labelled examples).
+    """
     feats = np.asarray(feats); y = np.asarray(y); subject = np.asarray(subject)
     oof_pred = np.full(len(y), -1)
     oof_prob = np.zeros((len(y), len(np.unique(y))))
     fold_subject_roc_aucs = []
     fold_subject_pr_aucs = []
 
-    for tr, te in _subject_stratified_folds(subject, y, n_folds, seed):
+    for tr, te in _subject_stratified_folds(subject, y, n_folds, seed): # this runs 5 times for 5 folds, each run has two arrays of train_idx and test_idx
         if few_shot_subjects is not None:
-            tr = _few_shot_subset(tr, subject, y, few_shot_subjects, seed)
+            tr = _few_shot_subset(tr, subject, y, few_shot_subjects, seed,
+                                  group=group, from_group=few_shot_fr_group)
             if len(np.unique(y[tr])) < 2:
                 continue
         sc = StandardScaler().fit(feats[tr])

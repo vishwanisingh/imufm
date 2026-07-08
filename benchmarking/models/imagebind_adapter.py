@@ -50,21 +50,39 @@ class ImageBindAdapter(ModelAdapter):
     supports_features = True
     supports_finetune = True
 
-    def __init__(self, native_rate_hz, tracker="right", device="cpu", **kw):
+    def __init__(self, native_rate_hz, tracker="right", device="cpu",
+                 pretrained=True, **kw):
         super().__init__(native_rate_hz, **kw)
         self.tracker = tracker
         self.device = device
+        self.pretrained = pretrained
+        self.is_scratch = not pretrained
         self.model = None
         self._MT = None
 
     def load(self):
-        import copy, torch  # noqa
+        import copy, torch
         from imagebind.models import imagebind_model
         from imagebind.models.imagebind_model import ModalityType
         self._MT = ModalityType
-        self.model = imagebind_model.imagebind_huge(pretrained=True)
+        self.model = imagebind_model.imagebind_huge(pretrained=self.pretrained)
+        if not self.pretrained:
+            print("[imagebind] scratch init — random weights")
         self.model.eval().to(self.device)
         self._orig_state = copy.deepcopy(self.model.state_dict())
+
+    def _top_parameters(self):
+        """Last transformer block of the IMU modality trunk for ft_last_block."""
+        try:
+            # ImageBind stores per-modality trunks; IMU key is ModalityType.IMU
+            imu_trunk = self.model.modality_trunks[self._MT.IMU]
+            blocks = list(imu_trunk.children())
+            if blocks:
+                return blocks[-1].parameters()
+        except (AttributeError, KeyError, TypeError):
+            pass
+        blocks = list(self.model.children())
+        return blocks[-1].parameters() if blocks else self.model.parameters()
 
     def _prep_numpy(self, X):
         return (imagebind_prep(X, self.native_rate_hz, self.tracker),)
