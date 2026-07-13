@@ -16,3 +16,4 @@ storage/
 benchmarking/external/
 wandb/
 benchmarking/results/
+benchmarking/visualization/figures/
