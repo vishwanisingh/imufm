@@ -54,7 +54,8 @@ def run_finetune(adapter, X, y, subject, n_folds=10, seed=42,
     X = np.asarray(X)
     y = np.asarray(y)
     subject = np.asarray(subject)
-    n_classes = len(np.unique(y))
+    all_classes = np.unique(y)   # label value per oof_prob column, for retrieval_at_k
+    n_classes = len(all_classes)
 
     oof_pred  = np.full(len(y), -1)
     oof_prob  = np.zeros((len(y), n_classes))
@@ -102,17 +103,18 @@ def run_finetune(adapter, X, y, subject, n_folds=10, seed=42,
         if subject_level:
             _, yt_f, yp_f, pr_f = aggregate_to_subject(subject[te], y[te], prob)
             if len(np.unique(yt_f)) >= 2:
-                m = classification_metrics(yt_f, yp_f, pr_f)
+                m = classification_metrics(yt_f, yp_f, pr_f, classes=all_classes)
                 if "roc_auc" in m:
                     fold_subject_roc_aucs.append(m["roc_auc"])
                 if "pr_auc" in m:
                     fold_subject_pr_aucs.append(m["pr_auc"])
 
     done = oof_pred >= 0
-    res = {"window": classification_metrics(y[done], oof_pred[done], oof_prob[done])}
+    res = {"window": classification_metrics(y[done], oof_pred[done], oof_prob[done],
+                                            classes=all_classes)}
     if subject_level:
         _, yt, yp, pr = aggregate_to_subject(subject[done], y[done], oof_prob[done])
-        res["subject"] = classification_metrics(yt, yp, pr)
+        res["subject"] = classification_metrics(yt, yp, pr, classes=all_classes)
         if len(np.unique(yt)) == 2:
             fpr, tpr, thresh = sklearn_roc_curve(yt, pr[:, 1])
             j = int(np.argmax(tpr - fpr))

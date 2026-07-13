@@ -72,8 +72,15 @@ class MomentAdapter(ModelAdapter):
     def load(self):
         import copy, torch
         from momentfm import MOMENTPipeline
+        # enable_gradient_checkpointing defaults to True in momentfm, trading
+        # training speed for lower memory use. We fine-tune on short 5s
+        # windows with small batches, so the memory savings aren't needed
+        # here and it's not worth the slower backward pass (this is what was
+        # making ft_full time out).
         self.model = MOMENTPipeline.from_pretrained(
-            self.model_id, model_kwargs={"task_name": "embedding"})
+            self.model_id,
+            model_kwargs={"task_name": "embedding",
+                         "enable_gradient_checkpointing": False})
         self.model.init()
         if not self.pretrained:
             # keep architecture, randomise all weights
@@ -86,11 +93,19 @@ class MomentAdapter(ModelAdapter):
         self._orig_state = copy.deepcopy(self.model.state_dict())
 
     def _top_parameters(self):
-        """Last transformer encoder layer + norm for ft_last_block fine-tuning."""
+        """Last transformer encoder block for ft_last_block fine-tuning.
+
+        MOMENT's encoder is a HuggingFace T5Stack, which stores its blocks in
+        `.block` (a ModuleList), not `.layers` -- the old `.layers` lookup
+        always raised AttributeError and silently fell back to the last
+        top-level child module, which for task_name="embedding" is
+        self.head = nn.Identity() (zero parameters). That made ft_last_block
+        train nothing from the encoder, identical to ft_head_only.
+        """
         try:
-            enc_layers = self.model.encoder.layers
-            if enc_layers and len(enc_layers) > 0:
-                return enc_layers[-1].parameters()
+            enc_blocks = self.model.encoder.block
+            if enc_blocks and len(enc_blocks) > 0:
+                return enc_blocks[-1].parameters()
         except AttributeError:
             pass
         blocks = list(self.model.children())

@@ -18,6 +18,12 @@ PROJECT_DIR="/home/singh.vishwa/imubfm"
 ENV_NAME="/scratch/singh.vishwa/envs/imubfm"
 RESULTS_DIR="${PROJECT_DIR}/benchmarking/hpc_results"
 EVAL_TYPES="${EVAL_TYPES:-linear_probe ft_full ft_head_only ft_last_block}"
+MODELS="${MODELS:-moment moment_scratch}"
+# Optional: restrict to specific regimes (e.g. "full" or "1 3 5 10") so the
+# expensive full-shot regime and the cheap few-shot regimes can run as
+# separate jobs with separate --time budgets. Leave unset to run every
+# regime from config.yaml's few_shot_subjects list in one job.
+FEW_SHOT_SUBJECTS="${FEW_SHOT_SUBJECTS:-}"
 
 mkdir -p "${PROJECT_DIR}/logs" "${RESULTS_DIR}"
 
@@ -45,16 +51,24 @@ export HF_HOME="/scratch/singh.vishwa/.cache/huggingface"
 export HF_HUB_OFFLINE=1
 mkdir -p "${HF_HOME}"
 
+EXTRA_ARGS=()
+RUN_NAME="${MODELS// /_}_${EVAL_TYPES// /_}"
+if [[ -n "${FEW_SHOT_SUBJECTS}" ]]; then
+  EXTRA_ARGS+=(--few_shot_subjects ${FEW_SHOT_SUBJECTS})
+  RUN_NAME="${RUN_NAME}_${FEW_SHOT_SUBJECTS// /_}"
+fi
+
 export WANDB_MODE=offline
 python -m benchmarking.run_benchmark \
   --config benchmarking/config.yaml \
-  --models moment moment_scratch \
+  --models ${MODELS} \
   --device cuda \
   --downstream_tasks injury_vs_healthy task_recognition \
   --eval_types ${EVAL_TYPES} \
   --output "${RESULTS_DIR}" \
   --wandb \
   --wandb_project IMUBFM \
-  --wandb_run "moment_${EVAL_TYPES// /_}_${SLURM_JOB_ID}"
+  --wandb_run "${RUN_NAME}_${SLURM_JOB_ID}" \
+  "${EXTRA_ARGS[@]}"
 
 echo "==> Job finished at $(date)"

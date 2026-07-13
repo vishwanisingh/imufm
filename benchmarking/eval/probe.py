@@ -96,8 +96,9 @@ def run_probe(feats, y, subject, n_folds=10, seed=42,
     task_recognition where only healthy controls are used as labelled examples).
     """
     feats = np.asarray(feats); y = np.asarray(y); subject = np.asarray(subject)
+    all_classes = np.unique(y)   # label value per oof_prob column, for retrieval_at_k
     oof_pred = np.full(len(y), -1)
-    oof_prob = np.zeros((len(y), len(np.unique(y))))
+    oof_prob = np.zeros((len(y), len(all_classes)))
     fold_subject_roc_aucs = []
     fold_subject_pr_aucs = []
 
@@ -116,17 +117,18 @@ def run_probe(feats, y, subject, n_folds=10, seed=42,
         if subject_level:
             _, yt_f, yp_f, pr_f = aggregate_to_subject(subject[te], y[te], p)
             if len(np.unique(yt_f)) >= 2:
-                m = classification_metrics(yt_f, yp_f, pr_f)
+                m = classification_metrics(yt_f, yp_f, pr_f, classes=all_classes)
                 if "roc_auc" in m:
                     fold_subject_roc_aucs.append(m["roc_auc"])
                 if "pr_auc" in m:
                     fold_subject_pr_aucs.append(m["pr_auc"])
 
     done = oof_pred >= 0
-    res = {"window": classification_metrics(y[done], oof_pred[done], oof_prob[done])}
+    res = {"window": classification_metrics(y[done], oof_pred[done], oof_prob[done],
+                                            classes=all_classes)}
     if subject_level:
         _, yt, yp, pr = aggregate_to_subject(subject[done], y[done], oof_prob[done])
-        res["subject"] = classification_metrics(yt, yp, pr)
+        res["subject"] = classification_metrics(yt, yp, pr, classes=all_classes)
         if len(np.unique(yt)) == 2:
             fpr, tpr, thresh = sklearn_roc_curve(yt, pr[:, 1])
             j = int(np.argmax(tpr - fpr))   # Youden's index
