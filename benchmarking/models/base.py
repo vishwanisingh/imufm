@@ -67,6 +67,16 @@ class ModelAdapter(ABC):
         blocks = list(self.model.children())
         return blocks[-1].parameters() if blocks else self.model.parameters()
 
+    def _set_gradient_checkpointing(self, enabled: bool):
+        """Override for adapters whose encoder supports it (no-op by default).
+
+        Only matters for mode='full': head/last-block fine-tuning don't build
+        a backward graph through the frozen bulk of the encoder regardless
+        (autograd skips it once nothing upstream needs a gradient), so
+        checkpointing would just add recompute cost with no memory benefit.
+        """
+        pass
+
     def fit_finetune(self, X: np.ndarray, y: np.ndarray,
                      seed: int = 42, n_epochs: int = 20,
                      lr: float = 1e-4, batch_size: int = 32,
@@ -104,12 +114,19 @@ class ModelAdapter(ABC):
             enc_params = []
         else:
             raise ValueError(f"Unknown finetune mode: {mode!r}")
-        self._head, self._classes = _ft_loop(
-            enc_params, self._encode_tensor, inputs,
-            np.asarray(y, dtype=np.int64), n_epochs, lr, batch_size, seed, self.device,
-            epoch_log_fn=epoch_log_fn,
-            inputs_val=inputs_val, y_val=y_val_np, patience=patience,
-        )
+        # Only 'full' backprops through the whole encoder, so only 'full'
+        # benefits from trading recompute for the activation memory of every
+        # block — head/last already skip that graph via requires_grad.
+        self._set_gradient_checkpointing(mode == "full")
+        try:
+            self._head, self._classes = _ft_loop(
+                enc_params, self._encode_tensor, inputs,
+                np.asarray(y, dtype=np.int64), n_epochs, lr, batch_size, seed, self.device,
+                epoch_log_fn=epoch_log_fn,
+                inputs_val=inputs_val, y_val=y_val_np, patience=patience,
+            )
+        finally:
+            self._set_gradient_checkpointing(False)
         # Restore requires_grad so subsequent calls (probe / next ft variant) work.
         for p in self._encoder_parameters():
             p.requires_grad_(True)

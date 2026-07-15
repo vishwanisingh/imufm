@@ -73,10 +73,12 @@ class MomentAdapter(ModelAdapter):
         import copy, torch
         from momentfm import MOMENTPipeline
         # enable_gradient_checkpointing defaults to True in momentfm, trading
-        # training speed for lower memory use. We fine-tune on short 5s
-        # windows with small batches, so the memory savings aren't needed
-        # here and it's not worth the slower backward pass (this is what was
-        # making ft_full time out).
+        # training speed for lower memory use. Construct with it off — most
+        # eval paths (probe, ft_head_only, ft_last_block) never build a
+        # backward graph through the bulk of the encoder and don't need it —
+        # ft_full turns it back on per-call via _set_gradient_checkpointing,
+        # since that's the one mode that backprops through every block and
+        # OOMs a 32GB GPU without it.
         self.model = MOMENTPipeline.from_pretrained(
             self.model_id,
             model_kwargs={"task_name": "embedding",
@@ -110,6 +112,15 @@ class MomentAdapter(ModelAdapter):
             pass
         blocks = list(self.model.children())
         return blocks[-1].parameters() if blocks else self.model.parameters()
+
+    def _set_gradient_checkpointing(self, enabled: bool):
+        try:
+            if enabled:
+                self.model.encoder.gradient_checkpointing_enable()
+            else:
+                self.model.encoder.gradient_checkpointing_disable()
+        except AttributeError:
+            pass
 
     def _prep_numpy(self, X):
         x_enc, mask = moment_prep(X, self.native_rate_hz, self.fill)

@@ -670,6 +670,7 @@ def evaluate_model(name, adapter, records, cfg, sink=None, done: set | None = No
     ft_epochs = ft_cfg.get("n_epochs", 20)
     ft_lr = ft_cfg.get("lr", 1e-4)
     ft_bs = ft_cfg.get("batch_size", 32)
+    ft_full_bs = ft_cfg.get("full_batch_size", ft_bs)
     ft_patience = ft_cfg.get("patience", 5)
     n_few_seeds = cfg.get("few_shot_n_seeds", 5)
     rows = []
@@ -814,7 +815,8 @@ def evaluate_model(name, adapter, records, cfg, sink=None, done: set | None = No
                         )
                         ft_few = run_finetune(adapter, ws.X, y_labels, ws.subject, n_folds, seed,
                                               few_shot_subjects=k, subject_level=subject_level,
-                                              n_epochs=ft_epochs, lr=ft_lr, batch_size=ft_bs,
+                                              n_epochs=ft_epochs, lr=ft_lr,
+                                              batch_size=(ft_full_bs if ft_variant == "ft_full" else ft_bs),
                                               epoch_log_fn=epoch_cb,
                                               group=group_arr, few_shot_fr_group=few_shot_fr_group,
                                               return_oof_feats=want_oof_feats,
