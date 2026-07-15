@@ -71,10 +71,12 @@ class ModelAdapter(ABC):
                      seed: int = 42, n_epochs: int = 20,
                      lr: float = 1e-4, batch_size: int = 32,
                      epoch_log_fn=None, X_val=None, y_val=None,
-                     mode: str = "full"):
+                     mode: str = "full", patience: int | None = None):
         """Reset to pretrained weights, attach a linear head, train end-to-end.
 
         mode: 'full' = all encoder params, 'last' = last block only, 'head' = head only.
+        patience: stop early after this many epochs with no val-metric improvement
+            (only takes effect when X_val/y_val are given; otherwise runs n_epochs).
         """
         if not hasattr(self, "_orig_state"):
             raise RuntimeError(f"{self.name}.load() must be called before fit_finetune()")
@@ -106,7 +108,7 @@ class ModelAdapter(ABC):
             enc_params, self._encode_tensor, inputs,
             np.asarray(y, dtype=np.int64), n_epochs, lr, batch_size, seed, self.device,
             epoch_log_fn=epoch_log_fn,
-            inputs_val=inputs_val, y_val=y_val_np,
+            inputs_val=inputs_val, y_val=y_val_np, patience=patience,
         )
         # Restore requires_grad so subsequent calls (probe / next ft variant) work.
         for p in self._encoder_parameters():
@@ -148,7 +150,7 @@ class ModelAdapter(ABC):
 
 def _ft_loop(encoder_params, encode_fn, inputs, y,
              n_epochs, lr, batch_size, seed, device,
-             epoch_log_fn=None, inputs_val=None, y_val=None):
+             epoch_log_fn=None, inputs_val=None, y_val=None, patience=None):
     """Train a linear head end-to-end with the encoder.
 
     encoder_params: iterable of nn.Parameter (from the encoder to fine-tune)
@@ -156,6 +158,9 @@ def _ft_loop(encoder_params, encode_fn, inputs, y,
     inputs:         tuple of numpy arrays (one per arg to encode_fn)
     y:              int64 label array
     inputs_val/y_val: optional held-out data; enables per-epoch val metrics
+    patience:       stop after this many epochs with no val-metric improvement
+        (requires inputs_val/y_val; a full ft_full run on a large encoder can
+        otherwise burn its entire epoch budget well past convergence)
     Returns:        trained nn.Linear head (on device, in eval mode)
     """
     import torch
@@ -189,6 +194,7 @@ def _ft_loop(encoder_params, encode_fn, inputs, y,
     best_val_loss = float("inf")
     best_val_metric = -float("inf")  # for val_auc (higher = better)
     best_state = None                # saved head state at best epoch
+    epochs_since_improve = 0
 
     head.train()
     for ep in range(n_epochs):
@@ -247,6 +253,7 @@ def _ft_loop(encoder_params, encode_fn, inputs, y,
                     best_val_loss = avg_val
                     best_state = {k: v.clone() for k, v in head.state_dict().items()}
             metrics["is_best"] = is_best
+            epochs_since_improve = 0 if is_best else epochs_since_improve + 1
             head.train()
 
         val_str = (
@@ -257,6 +264,10 @@ def _ft_loop(encoder_params, encode_fn, inputs, y,
         print(f"    epoch {ep+1:>2d}/{n_epochs}  loss={avg_train:.4f}{val_str}")
         if epoch_log_fn is not None:
             epoch_log_fn(ep, metrics)
+        if (patience is not None and inputs_val is not None and y_val is not None
+                and epochs_since_improve >= patience and ep + 1 < n_epochs):
+            print(f"    early stop: no val improvement in {patience} epochs")
+            break
 
     # Restore best-epoch checkpoint so OOF predictions reflect the best epoch,
     # not the potentially over-fit final epoch.

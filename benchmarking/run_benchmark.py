@@ -656,7 +656,8 @@ def evaluate_model(name, adapter, records, cfg, sink=None, done: set | None = No
                    eval_types: tuple = ("linear_probe", "ft_full", "ft_head_only", "ft_last_block"),
                    transfer_sink=None, transfer_done: set | None = None,
                    oof_path: str | None = None,
-                   fold_aucs_path: str | None = None) -> list[dict]:
+                   fold_aucs_path: str | None = None,
+                   ft_ckpt_dir: str | None = None) -> list[dict]:
     print(f"\n=== {name} ===")
     _sink = sink or (lambda r: None)
     _done = done if done is not None else set()
@@ -669,6 +670,7 @@ def evaluate_model(name, adapter, records, cfg, sink=None, done: set | None = No
     ft_epochs = ft_cfg.get("n_epochs", 20)
     ft_lr = ft_cfg.get("lr", 1e-4)
     ft_bs = ft_cfg.get("batch_size", 32)
+    ft_patience = ft_cfg.get("patience", 5)
     n_few_seeds = cfg.get("few_shot_n_seeds", 5)
     rows = []
 
@@ -805,13 +807,21 @@ def evaluate_model(name, adapter, records, cfg, sink=None, done: set | None = No
                         epoch_cb = _make_epoch_log_fn(name, combo, regime,
                                                       eval_type=ft_variant)
                         want_oof_feats = (k is None)
+                        ckpt_path = (
+                            os.path.join(ft_ckpt_dir,
+                                        f"{name}__{combo}__{ft_variant}__{regime}__{downstream_task}.npz")
+                            if ft_ckpt_dir else None
+                        )
                         ft_few = run_finetune(adapter, ws.X, y_labels, ws.subject, n_folds, seed,
                                               few_shot_subjects=k, subject_level=subject_level,
                                               n_epochs=ft_epochs, lr=ft_lr, batch_size=ft_bs,
                                               epoch_log_fn=epoch_cb,
                                               group=group_arr, few_shot_fr_group=few_shot_fr_group,
                                               return_oof_feats=want_oof_feats,
-                                              finetune_mode=ft_mode)
+                                              finetune_mode=ft_mode,
+                                              ckpt_path=ckpt_path, patience=ft_patience)
+                        if ckpt_path and os.path.exists(ckpt_path):
+                            os.remove(ckpt_path)  # run finished; checkpoint no longer needed
                         if ft_few.get("subject_oof"):
                             oof_key = (name, combo, ft_variant, regime, downstream_task)
                             _wb_curve_data[oof_key] = ft_few["subject_oof"]
@@ -916,6 +926,8 @@ def run(cfg, models, args) -> list[dict]:
     _load_oof_store(oof_path)
     fold_aucs_path = os.path.join(args.output, "fold_aucs.jsonl")
     _load_fold_aucs_store(fold_aucs_path)
+    ft_ckpt_dir = os.path.join(args.output, "ft_checkpoints")
+    os.makedirs(ft_ckpt_dir, exist_ok=True)
     downstream_tasks = tuple(getattr(args, "downstream_tasks", ["injury_vs_healthy"]))
 
     # Transfer sink is only opened when task_recognition is requested; the
@@ -937,7 +949,8 @@ def run(cfg, models, args) -> list[dict]:
                                        eval_types=eval_types,
                                        transfer_sink=tr_sink, transfer_done=tr_done,
                                        oof_path=oof_path,
-                                       fold_aucs_path=fold_aucs_path)
+                                       fold_aucs_path=fold_aucs_path,
+                                       ft_ckpt_dir=ft_ckpt_dir)
             _log_live_summary_table(all_rows)
     finally:
         close()
