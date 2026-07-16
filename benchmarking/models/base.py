@@ -296,15 +296,37 @@ def _ft_loop(encoder_params, encode_fn, inputs, y,
 
 
 def resample_linear(X: np.ndarray, src_hz: float, dst_hz: float) -> np.ndarray:
-    """Cheap per-channel linear resample of (N, L, C) along the time axis."""
+    """Vectorized per-channel linear resample of (N, L, C) along the time axis.
+
+    src_t/dst_t (both evenly-spaced linspace(0, 1, .)) are identical for every
+    window and channel, so the interpolation weights can be computed once and
+    applied to the whole (N, L, C) array in one shot. This used to be a
+    per-window, per-channel Python loop calling np.interp — negligible for a
+    handful of windows, but called on every fold's train/val/test split across
+    every fine-tune regime/variant it adds up to millions of calls for a
+    combo the size of "all", which dominated wall-clock time far more than
+    the actual model compute.
+    """
     if abs(src_hz - dst_hz) < 1e-6:
         return X
     n, L, c = X.shape
     new_L = max(1, int(round(L * dst_hz / src_hz)))
-    src_t = np.linspace(0.0, 1.0, L)
-    dst_t = np.linspace(0.0, 1.0, new_L)
-    out = np.empty((n, new_L, c), dtype=X.dtype)
-    for i in range(n):
-        for ch in range(c):
-            out[i, :, ch] = np.interp(dst_t, src_t, X[i, :, ch])
-    return out
+    if L == 1 or new_L == 1:
+        # Degenerate case np.interp still handles but the index math below
+        # (which divides by L-1/new_L-1) doesn't.
+        out = np.empty((n, new_L, c), dtype=X.dtype)
+        src_t = np.linspace(0.0, 1.0, L)
+        dst_t = np.linspace(0.0, 1.0, new_L)
+        for i in range(n):
+            for ch in range(c):
+                out[i, :, ch] = np.interp(dst_t, src_t, X[i, :, ch])
+        return out
+    # Position of each destination sample in source-index units, then the
+    # two neighboring source indices and the blend weight between them —
+    # exactly what np.interp does per-call, computed once for all (N, C).
+    pos = np.linspace(0.0, 1.0, new_L) * (L - 1)
+    lo = np.floor(pos).astype(np.int64)
+    hi = np.minimum(lo + 1, L - 1)
+    frac = (pos - lo).astype(X.dtype)
+    return (X[:, lo, :] * (1.0 - frac)[None, :, None]
+            + X[:, hi, :] * frac[None, :, None]).astype(X.dtype)

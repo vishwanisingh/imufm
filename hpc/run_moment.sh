@@ -59,7 +59,10 @@ if [[ -n "${FEW_SHOT_SUBJECTS}" ]]; then
 fi
 
 export WANDB_MODE=offline
-python -m benchmarking.run_benchmark \
+# Unbuffered stdout: without this, print()s only flush once the buffer fills
+# or the process exits, so a `tail`/`tail -f` on the .out file shows nothing
+# for hours even while the job is genuinely making per-fold progress.
+python -u -m benchmarking.run_benchmark \
   --config benchmarking/config.yaml \
   --models ${MODELS} \
   --device cuda \
