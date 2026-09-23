@@ -34,7 +34,7 @@ export PYTHONNOUSERSITE=1
 
 cd "${PROJECT_DIR}"
 
-# Handcrafted (LR baseline) — CPU only, linear_probe only, all regimes
+# Handcrafted (LR baseline) - CPU only, linear_probe only, all regimes
 export WANDB_MODE=offline
 python -m benchmarking.run_benchmark \
   --config benchmarking/config.yaml \

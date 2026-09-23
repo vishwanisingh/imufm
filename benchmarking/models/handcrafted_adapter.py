@@ -1,7 +1,7 @@
 """Hand-crafted feature baseline.
 
 Computes per-channel time-domain and frequency-domain statistics from raw
-windows, then hands the feature matrix to the standard LR probe — no neural
+windows, then hands the feature matrix to the standard LR probe - no neural
 network, no pretraining. Serves as a classical ML baseline to show how much
 learned representations add over tried-and-tested engineered features.
 
@@ -75,7 +75,7 @@ def compute_features(X: np.ndarray, fs: float) -> np.ndarray:
 
 
 class HandcraftedAdapter(ModelAdapter):
-    """Classical feature engineering baseline — no neural network."""
+    """Classical feature engineering baseline - no neural network."""
     name = "handcrafted"
     supports_zeroshot = False
     supports_features = True

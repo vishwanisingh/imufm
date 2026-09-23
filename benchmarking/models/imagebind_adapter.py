@@ -67,18 +67,34 @@ class ImageBindAdapter(ModelAdapter):
         self._MT = ModalityType
         self.model = imagebind_model.imagebind_huge(pretrained=self.pretrained)
         if not self.pretrained:
-            print("[imagebind] scratch init — random weights")
+            print("[imagebind] scratch init - random weights")
         self.model.eval().to(self.device)
         self._orig_state = copy.deepcopy(self.model.state_dict())
 
     def _top_parameters(self):
-        """Last transformer block of the IMU modality trunk for ft_last_block."""
+        """Last transformer block of the IMU modality trunk for ft_last_block.
+
+        The IMU trunk is a SimpleTransformer whose direct children are
+        [pre_transformer_layer, blocks (the actual transformer stack),
+        post_transformer_layer] -- the first and last are zero-parameter
+        norm/reshape wrappers (Sequential/EinOpsRearrange). Taking
+        children()[-1] as if it were a flat block list silently grabbed the
+        zero-param post_transformer_layer, so ft_last_block trained nothing
+        beyond the head -- identical to ft_head_only. Pick the child with
+        the most parameters (the real block stack) and take *its* last
+        block instead.
+        """
         try:
             # ImageBind stores per-modality trunks; IMU key is ModalityType.IMU
             imu_trunk = self.model.modality_trunks[self._MT.IMU]
-            blocks = list(imu_trunk.children())
-            if blocks:
-                return blocks[-1].parameters()
+            children = list(imu_trunk.children())
+            if children:
+                block_stack = max(children,
+                                  key=lambda c: sum(p.numel() for p in c.parameters()))
+                sub_blocks = list(block_stack.children())
+                if sub_blocks:
+                    return sub_blocks[-1].parameters()
+                return block_stack.parameters()
         except (AttributeError, KeyError, TypeError):
             pass
         blocks = list(self.model.children())

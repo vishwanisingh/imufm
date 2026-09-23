@@ -17,7 +17,7 @@ def _load_ft_checkpoint(ckpt_path):
     """Load per-fold progress for a (model, combo, eval_type, regime) run.
 
     Returns None if there's nothing to resume from (first attempt, or a
-    write got cut short — a truncated/corrupt npz is treated as absent
+    write got cut short - a truncated/corrupt npz is treated as absent
     rather than crashing the run).
     """
     if ckpt_path is None or not os.path.exists(ckpt_path):
@@ -102,7 +102,7 @@ def run_finetune(adapter, X, y, subject, n_folds=10, seed=42,
     final OOF prediction on the held-out test fold.
 
     ckpt_path: if set, each fold's OOF contribution is persisted here as it
-        completes and reloaded on the next call — a full ft_full sweep on a
+        completes and reloaded on the next call - a full ft_full sweep on a
         large encoder can take many fold-lengths longer than one HPC walltime,
         and without this a killed job re-trains every fold from scratch.
     patience: forwarded to adapter.fit_finetune for early stopping.

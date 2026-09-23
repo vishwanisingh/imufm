@@ -6,9 +6,9 @@ set -euo pipefail
 
 ENV_NAME="/scratch/singh.vishwa/envs/imubfm"
 REMOTE_DIR="/home/singh.vishwa/imubfm"
-CUDA_VERSION="cu121"  # Explorer has cuda/12.3.0 — cu121 wheels are compatible
+CUDA_VERSION="cu121"  # Explorer has cuda/12.3.0 - cu121 wheels are compatible
 
-# Load anaconda/conda module — auto-discover whatever version is available
+# Load anaconda/conda module - auto-discover whatever version is available
 module purge
 _load_conda() {
   # Try common module names on Northeastern Explorer/Discovery
@@ -53,7 +53,7 @@ conda activate "${ENV_NAME}"
 # Verify we are actually inside the env before installing anything
 ACTIVE_ENV=$(conda info --json | python -c "import sys,json; print(json.load(sys.stdin)['active_prefix'])")
 if [[ "${ACTIVE_ENV}" != "${ENV_NAME}" ]]; then
-  echo "ERROR: conda activate failed — active env is '${ACTIVE_ENV}', expected '${ENV_NAME}'"
+  echo "ERROR: conda activate failed - active env is '${ACTIVE_ENV}', expected '${ENV_NAME}'"
   exit 1
 fi
 echo "==> Active env: ${ACTIVE_ENV} (Python $(python --version))"
@@ -68,7 +68,7 @@ echo "==> Installing core requirements..."
 pip install "numpy>=1.26"
 
 # requirements.txt is frozen from a local dev machine on a different CUDA
-# version (currently cu13x) — installing it as-is would drag in mismatched
+# version (currently cu13x) - installing it as-is would drag in mismatched
 # nvidia-* runtime libs (e.g. nvidia-nvjitlink-cu13) on top of the cu121
 # torch just installed above, breaking `import torch` with a missing
 # libnvJitLink.so.12. Strip torch/torchvision/torchaudio/nvidia-* pins so

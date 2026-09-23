@@ -14,7 +14,7 @@ Interpretation
 If the frozen representation is population-invariant, a probe trained purely
 on healthy movement should classify patient movement about equally well.
 A large positive gap is evidence that the representation does NOT transfer
-cleanly to clinical movement — the frozen features carry a healthy-vs-patient
+cleanly to clinical movement - the frozen features carry a healthy-vs-patient
 confound that the probe cannot overcome.
 
 Using a linear probe (not a fine-tuned head) deliberately measures the quality
@@ -43,7 +43,7 @@ def run_transfer_probe(
 
     Parameters
     ----------
-    feats:      (N, D) frozen embeddings — same array you pass to run_probe.
+    feats:      (N, D) frozen embeddings - same array you pass to run_probe.
     y_task:     (N,)  integer task labels (e.g. 1-6).
     y_group:    (N,)  group labels: 0 = healthy control, 1 = patient.
     subject:    (N,)  subject IDs (str or int).

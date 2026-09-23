@@ -54,7 +54,7 @@ finetune:
   patience: 5                   # early stop if inner-val AUC hasn't improved in this many epochs
   # ft_full unfreezes the whole encoder, so autograd retains forward
   # activations for every block during backprop (unlike ft_head_only/
-  # ft_last_block, which only retain the unfrozen tail) — that's ~8x the
+  # ft_last_block, which only retain the unfrozen tail) - that's ~8x the
   # activation memory of the other variants at the same batch size, and
   # OOMs a 32GB GPU at batch_size=32 with MOMENT-large. Override just for
   # ft_full; leave batch_size alone for the cheap variants.

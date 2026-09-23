@@ -17,7 +17,7 @@ from sklearn.preprocessing import StandardScaler
 
 
 def _ece(y_true, y_prob_pos, n_bins=5) -> float:
-    """ECE with equal-count (quantile) bins — more stable than uniform bins for
+    """ECE with equal-count (quantile) bins - more stable than uniform bins for
     small subject counts (~60). Each bin gets n/n_bins samples regardless of the
     probability distribution, avoiding the sparse-bin instability of uniform ECE."""
     n = len(y_true)

@@ -24,9 +24,9 @@ fi
 echo "==> Syncing ${LOCAL_DIR}"
 echo "     to  ${HPC_USER}@${HPC_HOST}:${REMOTE_DIR}"
 if [[ "${SKIP_DATA}" == true ]]; then
-  echo "    (skipping storage/ — code-only sync)"
+  echo "    (skipping storage/ - code-only sync)"
 else
-  echo "    (including storage/ — first-time upload may take a while)"
+  echo "    (including storage/ - first-time upload may take a while)"
 fi
 
 ssh "${HPC_USER}@${HPC_HOST}" "mkdir -p ${REMOTE_DIR}"

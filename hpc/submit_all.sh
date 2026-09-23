@@ -32,7 +32,7 @@ done
 
 mkdir -p "${PROJECT_DIR}/logs"
 
-[[ "${DRY_RUN}" == true ]] && echo "==> Dry run — nothing will be submitted."
+[[ "${DRY_RUN}" == true ]] && echo "==> Dry run - nothing will be submitted."
 
 submit() {
   local script="$1" eval_type="$2" time_limit="$3" mem="$4"
@@ -50,13 +50,13 @@ submit() {
 }
 
 echo ""
-echo "==> Probe jobs  (linear_probe — frozen features, fast)"
+echo "==> Probe jobs  (linear_probe - frozen features, fast)"
 if [[ "${DO_PROBE}" == true ]]; then
   submit "${HPC_DIR}/run_sslwearables.sh" "linear_probe" "02:00:00" "32G"
   submit "${HPC_DIR}/run_moment.sh"       "linear_probe" "05:00:00" "64G"
   submit "${HPC_DIR}/run_imagebind.sh"    "linear_probe" "05:00:00" "64G"
   submit "${HPC_DIR}/run_unimts.sh"       "linear_probe" "02:00:00" "64G"
-  # Handcrafted LR baseline — CPU only, submits directly (no EVAL_TYPES override needed)
+  # Handcrafted LR baseline - CPU only, submits directly (no EVAL_TYPES override needed)
   if [[ "${DRY_RUN}" == true ]]; then
     echo "  [dry-run] sbatch ${HPC_DIR}/run_handcrafted.sh"
   else
@@ -66,7 +66,7 @@ if [[ "${DO_PROBE}" == true ]]; then
 fi
 
 echo ""
-echo "==> ft_full jobs  (all weights — most expensive; full regime dominates)"
+echo "==> ft_full jobs  (all weights - most expensive; full regime dominates)"
 if [[ "${DO_FT_FULL}" == true ]]; then
   submit "${HPC_DIR}/run_sslwearables.sh" "ft_full" "08:00:00" "32G"
   submit "${HPC_DIR}/run_moment.sh"       "ft_full" "08:00:00" "64G"
@@ -75,7 +75,7 @@ if [[ "${DO_FT_FULL}" == true ]]; then
 fi
 
 echo ""
-echo "==> ft_head_only jobs  (frozen encoder — similar to probe speed)"
+echo "==> ft_head_only jobs  (frozen encoder - similar to probe speed)"
 if [[ "${DO_FT_HEAD}" == true ]]; then
   submit "${HPC_DIR}/run_sslwearables.sh" "ft_head_only" "04:00:00" "32G"
   submit "${HPC_DIR}/run_moment.sh"       "ft_head_only" "08:00:00" "64G"
@@ -84,7 +84,7 @@ if [[ "${DO_FT_HEAD}" == true ]]; then
 fi
 
 echo ""
-echo "==> ft_last_block jobs  (one block unfrozen — moderate)"
+echo "==> ft_last_block jobs  (one block unfrozen - moderate)"
 if [[ "${DO_FT_LAST}" == true ]]; then
   submit "${HPC_DIR}/run_sslwearables.sh" "ft_last_block" "07:00:00" "32G"
   submit "${HPC_DIR}/run_moment.sh"       "ft_last_block" "08:00:00" "64G"

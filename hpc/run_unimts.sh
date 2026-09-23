@@ -19,7 +19,7 @@ ENV_NAME="/scratch/singh.vishwa/envs/imubfm"
 RESULTS_DIR="${PROJECT_DIR}/benchmarking/hpc_results"
 EVAL_TYPES="${EVAL_TYPES:-linear_probe ft_full ft_head_only ft_last_block}"
 
-# UniMTS repo and checkpoint paths — update UNIMTS_CKPT to your actual checkpoint file
+# UniMTS repo and checkpoint paths - update UNIMTS_CKPT to your actual checkpoint file
 UNIMTS_REPO="${PROJECT_DIR}/benchmarking/external/UniMTS"
 UNIMTS_CKPT="${PROJECT_DIR}/benchmarking/external/UniMTS/checkpoint/UniMTS.pth"
 

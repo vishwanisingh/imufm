@@ -46,6 +46,7 @@ SCRATCH_PAIRS = [
     ("sslwearables_right", "sslwearables_scratch_right"),
     ("unimts", "unimts_scratch"),
     ("imagebind", "imagebind_scratch"),
+    ("moment", "moment_scratch"),
 ]
 
 CHANCE = 0.5
@@ -103,7 +104,7 @@ def plot_best_model_comparison(df, outdir):
             fontsize=8, ha="center", va="bottom")
     ax.set_xlim(0.4, 1.0)
     ax.set_xlabel("Subject-level ROC-AUC (best config, full data)")
-    ax.set_title("Best configuration per model — injury vs healthy")
+    ax.set_title("Best configuration per model - injury vs healthy")
     for yi, v, e in zip(y, vals, err):
         ax.text(v + e + 0.008, yi, f"{v:.3f}", va="center", fontsize=8)
     _save(fig, outdir, "best_model_comparison.png")
@@ -265,8 +266,9 @@ def plot_sensor_placement(df, outdir):
 def plot_consolidated_comparison(df, outdir):
     """One figure: every backbone, showing pretrained-LP, pretrained-FT and
     scratch-FT side by side. Scratch has no linear probe (random backbone),
-    and MOMENT/handcrafted exist only as linear probes -- missing bars are
-    simply left out rather than faked."""
+    and handcrafted has no scratch/fine-tune variant at all (fixed features,
+    nothing to fine-tune) -- missing bars are simply left out rather than
+    faked."""
     full = df[df.regime == "full"]
     backbones = ["sslwearables_head", "sslwearables_left", "sslwearables_right",
                  "unimts", "moment", "imagebind", "handcrafted"]
@@ -276,6 +278,7 @@ def plot_consolidated_comparison(df, outdir):
         "sslwearables_right": "sslwearables_scratch_right",
         "unimts": "unimts_scratch",
         "imagebind": "imagebind_scratch",
+        "moment": "moment_scratch",
     }
     xlabels = {"sslwearables_head": "ssl_head", "sslwearables_left": "ssl_left",
                "sslwearables_right": "ssl_right", "unimts": "unimts",
@@ -321,12 +324,12 @@ def plot_consolidated_comparison(df, outdir):
     ax.set_xticklabels([xlabels[b] for b in backbones], rotation=15, ha="right")
     ax.set_ylabel("Subject ROC-AUC")
     ax.set_ylim(0.4, 1.02)
-    ax.set_title("All backbones — pretrained vs from scratch, "
+    ax.set_title("All backbones - pretrained vs from scratch, "
                  "linear probe vs full fine-tune (full data)")
     ax.legend(loc="upper right", fontsize=9)
     ax.text(0.0, 0.402,
             "note: scratch has no linear probe (random backbone); "
-            "MOMENT & handcrafted are linear-probe only",
+            "handcrafted is linear-probe only (fixed features, no fine-tune)",
             fontsize=7.5, color="#666", style="italic")
     _save(fig, outdir, "consolidated_comparison.png")
 
@@ -412,7 +415,7 @@ def plot_all_configs_winner_highlight(df, outdir, eval_subset=None,
     subset_note = ("all eval types" if eval_subset is None
                    else " + ".join(EVAL_LABELS.get(e, e) for e in eval_subset))
     sort_note = "sorted by ROC-AUC" if sort_by == "value" else "grouped by model"
-    ax.set_title(f"All {n} model × config results — winner vs loser per model\n"
+    ax.set_title(f"All {n} model × config results - winner vs loser per model\n"
                  f"({subset_note}, {sort_note})", fontsize=11)
     fig.tight_layout()
     if sort_by == "value":
@@ -427,7 +430,7 @@ def plot_all_configs_winner_highlight(df, outdir, eval_subset=None,
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--csv", default="benchmarking/results/results.csv")
-    ap.add_argument("--outdir", default="benchmarking/visualization/figures")
+    ap.add_argument("--outdir", default="benchmarking/visualization/figures/baseline")
     args = ap.parse_args()
     os.makedirs(args.outdir, exist_ok=True)
 

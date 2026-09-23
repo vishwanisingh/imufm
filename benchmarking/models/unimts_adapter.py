@@ -105,7 +105,7 @@ class UniMTSAdapter(ModelAdapter):
         else:
             self._in_channels = 6
             self.model = ST_GCN_18(in_channels=6)
-            print("[unimts] scratch init — random weights")
+            print("[unimts] scratch init - random weights")
 
         self.model.eval().to(self.device)
         self._orig_state = copy.deepcopy(self.model.state_dict())

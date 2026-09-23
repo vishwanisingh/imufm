@@ -73,9 +73,9 @@ class MomentAdapter(ModelAdapter):
         import copy, torch
         from momentfm import MOMENTPipeline
         # enable_gradient_checkpointing defaults to True in momentfm, trading
-        # training speed for lower memory use. Construct with it off — most
+        # training speed for lower memory use. Construct with it off - most
         # eval paths (probe, ft_head_only, ft_last_block) never build a
-        # backward graph through the bulk of the encoder and don't need it —
+        # backward graph through the bulk of the encoder and don't need it -
         # ft_full turns it back on per-call via _set_gradient_checkpointing,
         # since that's the one mode that backprops through every block and
         # OOMs a 32GB GPU without it.
@@ -90,7 +90,7 @@ class MomentAdapter(ModelAdapter):
                 if hasattr(m, "reset_parameters"):
                     m.reset_parameters()
             self.model.apply(_rand_init)
-            print("[moment] scratch init — weights randomised")
+            print("[moment] scratch init - weights randomised")
         self.model.eval().to(self.device)
         self._orig_state = copy.deepcopy(self.model.state_dict())
 

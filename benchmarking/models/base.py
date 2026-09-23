@@ -63,7 +63,7 @@ class ModelAdapter(ABC):
         return self.model.parameters()
 
     def _top_parameters(self):
-        """Last child block of the encoder — override per adapter for ft_last."""
+        """Last child block of the encoder - override per adapter for ft_last."""
         blocks = list(self.model.children())
         return blocks[-1].parameters() if blocks else self.model.parameters()
 
@@ -116,7 +116,7 @@ class ModelAdapter(ABC):
             raise ValueError(f"Unknown finetune mode: {mode!r}")
         # Only 'full' backprops through the whole encoder, so only 'full'
         # benefits from trading recompute for the activation memory of every
-        # block — head/last already skip that graph via requires_grad.
+        # block - head/last already skip that graph via requires_grad.
         self._set_gradient_checkpointing(mode == "full")
         try:
             self._head, self._classes = _ft_loop(
@@ -184,7 +184,7 @@ def _ft_loop(encoder_params, encode_fn, inputs, y,
     import torch.nn as nn
 
     # Remap arbitrary label values (e.g. task ids 1..6) to contiguous 0..n_cls-1
-    # indices — CrossEntropyLoss/bincount both assume 0-indexed class ids, which
+    # indices - CrossEntropyLoss/bincount both assume 0-indexed class ids, which
     # breaks for any label space that isn't already 0/1 (e.g. task_recognition).
     classes = np.unique(y)
     n_cls = len(classes)
@@ -301,7 +301,7 @@ def resample_linear(X: np.ndarray, src_hz: float, dst_hz: float) -> np.ndarray:
     src_t/dst_t (both evenly-spaced linspace(0, 1, .)) are identical for every
     window and channel, so the interpolation weights can be computed once and
     applied to the whole (N, L, C) array in one shot. This used to be a
-    per-window, per-channel Python loop calling np.interp — negligible for a
+    per-window, per-channel Python loop calling np.interp - negligible for a
     handful of windows, but called on every fold's train/val/test split across
     every fine-tune regime/variant it adds up to millions of calls for a
     combo the size of "all", which dominated wall-clock time far more than
@@ -322,7 +322,7 @@ def resample_linear(X: np.ndarray, src_hz: float, dst_hz: float) -> np.ndarray:
                 out[i, :, ch] = np.interp(dst_t, src_t, X[i, :, ch])
         return out
     # Position of each destination sample in source-index units, then the
-    # two neighboring source indices and the blend weight between them —
+    # two neighboring source indices and the blend weight between them -
     # exactly what np.interp does per-call, computed once for all (N, C).
     pos = np.linspace(0.0, 1.0, new_L) * (L - 1)
     lo = np.floor(pos).astype(np.int64)

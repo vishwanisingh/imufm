@@ -294,7 +294,7 @@ def _log_cluster_diagnostics(feats, y, subject, task=None,
 
     Unlike _log_embedding_plot (2D, min_dist tuned for readable scatter plots),
     this projects to n_components dims with min_dist=0.0 and a higher
-    n_neighbors — settings favor tight, well-separated clusters for HDBSCAN
+    n_neighbors - settings favor tight, well-separated clusters for HDBSCAN
     over visual aesthetics (see UMAP clustering best practices).
     """
     if _wandb is None or _wandb.run is None:
@@ -514,8 +514,19 @@ def _open_sink(output_dir: str):
     _writer = csv.DictWriter(fh, fieldnames=_RESULTS_FIELDNAMES, extrasaction="ignore")
 
     def sink(row: dict):
-        _writer.writerow(row)
-        fh.flush()
+        # Concurrent SLURM jobs on different nodes each hold their own append
+        # file handle to this same shared-filesystem path; O_APPEND is not
+        # reliably atomic across NFS/network-FS clients the way it is on a
+        # local disk, so without the lock two simultaneous writes can land at
+        # the same offset and corrupt each other (this is what produced the
+        # null-byte gaps found in results.csv).
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            fh.seek(0, os.SEEK_END)
+            _writer.writerow(row)
+            fh.flush()
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
     def close():
         fh.close()
@@ -540,7 +551,7 @@ def _open_transfer_sink(output_dir: str):
     """Open (or append to) the transfer-probe results CSV.
 
     Written to transfer_results.csv (separate from results.csv) because the
-    column schema — healthy_acc, patient_acc, acc_gap, … — differs from the
+    column schema - healthy_acc, patient_acc, acc_gap, … - differs from the
     standard probe rows and mixing them would leave most cells empty.
 
     Dedup key: (model, combo, downstream_task).
@@ -563,8 +574,13 @@ def _open_transfer_sink(output_dir: str):
     _writer = csv.DictWriter(fh, fieldnames=_TRANSFER_FIELDNAMES, extrasaction="ignore")
 
     def sink(row: dict):
-        _writer.writerow(row)
-        fh.flush()
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            fh.seek(0, os.SEEK_END)
+            _writer.writerow(row)
+            fh.flush()
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
     def close():
         fh.close()
@@ -1072,7 +1088,7 @@ def _log_wandb_charts(rows: list, epoch_rows: list, csv_path: str):
         fig.tight_layout()
         _wandb.log({chart_key: _fig_to_wandb(fig)})
 
-    # 3. Few-shot learning curves — one chart per (combo, eval_type), ±1 SD bands.
+    # 3. Few-shot learning curves - one chart per (combo, eval_type), ±1 SD bands.
     # Split by eval_type (rather than overlaying all 4 on one plot) so the
     # legend stays at ~1 line per model instead of ~1 per (model, eval_type)
     # -- with 12+ models x 4 eval_types that combined chart was an unreadable
@@ -1128,13 +1144,13 @@ def _log_wandb_charts(rows: list, epoch_rows: list, csv_path: str):
                     ax.axhline(0.5, color="gray", linestyle="--", linewidth=0.8, label="chance")
                     ax.legend(fontsize=7, ncol=2 if len(models) > 8 else 1)
                 title = _et_titles.get(eval_type, eval_type)
-                fig.suptitle(f"Few-shot curve ({combo}) — {title}  ±1 SD")
+                fig.suptitle(f"Few-shot curve ({combo}) - {title}  ±1 SD")
                 fig.tight_layout()
                 _wandb.log({f"few_shot_curve/{combo}/{eval_type}": _fig_to_wandb(fig)})
             else:
                 plt.close(fig)
 
-    # 4. Probe vs ft_* delta bar charts — one chart per ft variant vs linear_probe
+    # 4. Probe vs ft_* delta bar charts - one chart per ft variant vs linear_probe
     _ft_variants_present = [et for et in _all_eval_types if et != "linear_probe"]
     for ft_variant in _ft_variants_present:
         delta_entries = []
@@ -1219,19 +1235,19 @@ def _log_wandb_charts(rows: list, epoch_rows: list, csv_path: str):
 
         ax_roc.set_xlabel("False Positive Rate")
         ax_roc.set_ylabel("True Positive Rate")
-        ax_roc.set_title(f"ROC Curves — {eval_type} (full-shot)")
+        ax_roc.set_title(f"ROC Curves - {eval_type} (full-shot)")
         ax_roc.legend(fontsize=7, loc="lower right")
         ax_roc.set_aspect("equal")
         ax_pr.set_xlabel("Recall")
         ax_pr.set_ylabel("Precision")
-        ax_pr.set_title(f"PR Curves — {eval_type} (full-shot)")
+        ax_pr.set_title(f"PR Curves - {eval_type} (full-shot)")
         ax_pr.legend(fontsize=7, loc="upper right")
         ax_pr.set_xlim(-0.02, 1.02)
         ax_pr.set_ylim(-0.02, 1.02)
         fig.tight_layout()
         _wandb.log({f"roc_pr_curves/{eval_type}": _fig_to_wandb(fig)})
 
-    # 6. Per-subject score distribution — strip plot + filterable table
+    # 6. Per-subject score distribution - strip plot + filterable table
     for eval_type in _all_eval_types:
         items = sorted(
             [(m, oof) for (m, c, et, r, dt), oof in _wb_curve_data.items()
@@ -1284,7 +1300,7 @@ def _log_wandb_charts(rows: list, epoch_rows: list, csv_path: str):
                 ax.set_ylabel("P(patient)")
 
         fig.suptitle(
-            f"Per-subject score distribution — {eval_type}  (each dot = 1 subject, "
+            f"Per-subject score distribution - {eval_type}  (each dot = 1 subject, "
             f"red line = Youden threshold)")
         fig.tight_layout()
         _wandb.log({f"subject_score_dist/{eval_type}": _fig_to_wandb(fig)})
@@ -1299,7 +1315,7 @@ def _log_wandb_charts(rows: list, epoch_rows: list, csv_path: str):
     # 7. Calibration: reliability diagrams + ECE comparison
     from sklearn.calibration import calibration_curve as sklearn_cal_curve
 
-    # Reliability diagrams — one subplot per model, all eval types overlaid
+    # Reliability diagrams - one subplot per model, all eval types overlaid
     _cal_palette = {
         "linear_probe":  ("#4C72B0", "-"),
         "ft_full":       ("#DD8452", "--"),
@@ -1338,7 +1354,7 @@ def _log_wandb_charts(rows: list, epoch_rows: list, csv_path: str):
         fig.tight_layout()
         _wandb.log({"calibration/reliability_diagram": _fig_to_wandb(fig)})
 
-    # ECE bar chart — all eval types as grouped bars per model
+    # ECE bar chart - all eval types as grouped bars per model
     ece_data = {}
     for r in rows:
         if r.get("regime") != "full" or r.get("subject_ece") is None:
@@ -1361,7 +1377,7 @@ def _log_wandb_charts(rows: list, epoch_rows: list, csv_path: str):
             ax.set_xticks(x)
             ax.set_xticklabels(ece_models, rotation=30, ha="right")
             ax.set_ylabel("ECE  (lower = better calibrated)")
-            ax.set_title("Expected Calibration Error — all eval types  (full-shot)")
+            ax.set_title("Expected Calibration Error - all eval types  (full-shot)")
             ax.legend(fontsize=8)
             fig.tight_layout()
             _wandb.log({"calibration/ece_comparison": _fig_to_wandb(fig)})
@@ -1429,7 +1445,7 @@ def _log_wandb_charts(rows: list, epoch_rows: list, csv_path: str):
 
             axes[0].set_ylabel("Loss")
             axes[0].set_title(
-                f"Epoch curves — {model} / {combo} / {eval_type} / {regime}\n"
+                f"Epoch curves - {model} / {combo} / {eval_type} / {regime}\n"
                 "(solid=train, dashed=val; dotted=best epoch per fold)")
             axes[0].legend(fontsize=6, ncol=2)
             if n_rows > 1:
@@ -1441,7 +1457,7 @@ def _log_wandb_charts(rows: list, epoch_rows: list, csv_path: str):
             chart_key = f"epoch_curves/{model}/{combo}/{eval_type}/{regime}"
             _wandb.log({chart_key: _fig_to_wandb(fig)})
 
-    # 11. Per-fold subject-AUC distribution — strip plot of fold-level AUC values
+    # 11. Per-fold subject-AUC distribution - strip plot of fold-level AUC values
     #     per model per eval_type (shows CV stability).
     _fold_et_colors = plt.cm.tab10(np.linspace(0, 0.9, max(len(_all_eval_types), 1)))
     _fold_et_color_map = dict(zip(_all_eval_types, _fold_et_colors))
@@ -1482,7 +1498,7 @@ def _log_wandb_charts(rows: list, epoch_rows: list, csv_path: str):
             ax.set_ylim(0, 1.05)
             ax.axhline(0.5, color="gray", linestyle="--", linewidth=0.8)
             ax.set_ylabel(ylabel)
-            ax.set_title(f"Per-fold {ylabel} — {regime}  (each dot = 1 fold, bar = mean)")
+            ax.set_title(f"Per-fold {ylabel} - {regime}  (each dot = 1 fold, bar = mean)")
             ax.legend(fontsize=7)
             fig.tight_layout()
             _wandb.log({f"fold_auc_dist/{regime}/{metric_key}": _fig_to_wandb(fig)})
