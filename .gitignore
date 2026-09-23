@@ -5,11 +5,15 @@ __pycache__/
 build/
 dist/
 checkpoints/
-data/
 *.pt
 *.pth
 .ipynb_checkpoints/
 .pytest_cache/
 .venv/
+.env.local
 
 storage/
+benchmarking/external/
+wandb/
+benchmarking/results/
+benchmarking/visualization/figures/
